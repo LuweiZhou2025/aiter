@@ -10,9 +10,10 @@ h = h * exp(g_last) + k^T @ (v_new * exp(g_last - g_cumsum)).
 
 8 waves per workgroup in two sets of four; wave wt of either set owns token
 group wt (GEMM1) / K-row group wt (GEMM2). Every MFMA operand comes from LDS:
-  * set 0 runs GEMM1 transposed (b_v^T = h^T w^T, so u / v_new move as one
-    8-byte vector per token lane and V tile), the gate and the gated-v_new
-    scatter, and loads u / g one chunk ahead;
+  * set 0 runs GEMM1 transposed (b_v^T = h^T w^T, its V tiles permuted so a
+    lane's u / v_new columns of a token are contiguous: one 16-byte vector per
+    32 V columns, 8 bytes at BV=16), the gate and the gated-v_new scatter, and
+    loads u / g one chunk ahead;
   * set 1 stages the k / w panels (loaded one chunk ahead) and copies the bf16
     snapshot out of the h panel as whole [V][K] rows;
   * both run GEMM2 (h += k^T @ gated) for their own 64-K block and write h back
@@ -142,6 +143,39 @@ def _make_bf16_emitter(trunc: bool):
     return emit
 
 
+def _make_bf16_values(trunc: bool):
+    """``cvt(vecs) -> bf16x4 list`` for values that stay in registers: the
+    integer RNE, or -- when any lane of the wave probes NaN -- the reference
+    conversion for the whole wave (both agree on every non-NaN element), behind
+    a wave-uniform branch so the fast path carries only the probe (a per-lane
+    replay of a short store gets if-converted into selects that always run)."""
+    one = _make_bf16_converter(trunc)
+    if trunc or get_rocm_arch().startswith("gfx95"):
+        return lambda vecs: [one(v) for v in vecs]
+
+    def cvt(vecs):
+        fast = _concat([_bf16x4_rne_bits(v) for v in vecs])
+        acc = vecs[0].shuffle(vecs[0], [0, 1]) + vecs[0].shuffle(vecs[0], [2, 3])
+        for v in vecs[1:]:
+            acc = fx.fma(v.shuffle(v, [0, 1]), v.shuffle(v, [2, 3]), acc)
+        has_nan = _mlir_arith.cmpf(
+            _mlir_arith.CmpFPredicate.UNO, acc[0].ir_value(), acc[1].ir_value()
+        )
+        mask = rocdl.ballot(T.i64, has_nan)
+        any_nan = _mlir_arith.cmpi(
+            _mlir_arith.CmpIPredicate.ne, mask, fx.Int64(0).ir_value()
+        )
+        if_op = _scf.IfOp(any_nan, [fast.ir_value().type], has_else=True)
+        with ir.InsertionPoint(if_op.then_block):
+            _scf.YieldOp([_concat([one(v) for v in vecs]).ir_value()])
+        with ir.InsertionPoint(if_op.else_block):
+            _scf.YieldOp([fast.ir_value()])
+        res = fx.Vector(if_op.results[0], (4 * len(vecs),), fx.BFloat16)
+        return _split(res, 4)
+
+    return cvt
+
+
 def _concat(vecs):
     """Concatenate 1-D vectors of one dtype (scf.for state is one value each)."""
     out = vecs[0]
@@ -201,24 +235,33 @@ def compile_chunk_gated_delta_h_opt(
 
     _fast_exp = _make_fast_exp(G_IS_LOG2_SCALED)
     _emit_bf16 = _make_bf16_emitter(BF16_CONVERT_TRUNC)
+    _bf16_values = _make_bf16_values(BF16_CONVERT_TRUNC)
 
     WARP_SIZE = 64
     N_REPEAT = BV // 16
     NUM_WARPS = 8  # two sets of 4 waves; set s runs GEMM2 for 64-K block s
+    # k panel row-bit-4..5 swizzle and k staging form, picked per BV (layout
+    # only -- outputs do not depend on them): S<2,3,7> keeps the b32 pair store
+    # and the b64 quad store conflict free; at BV=16 HIP's S<2,2,8> measured
+    # faster, at BV=32 the quad store.
+    KP_SWZ_HI = (2, 3, 7) if BV >= 32 else (2, 2, 8)
+    QUAD_K_STORES = BV == 32
     BLOCK_THREADS = NUM_WARPS * WARP_SIZE
 
-    # k panels, one [64 K-rows][BT tokens] per 64-K block, in HIP's rotating-
-    # pair swizzle: b128 pair load + b16x2 scatter, so GEMM2's A frag is a b64.
+    # k panels, one [64 K-rows][BT tokens] per 64-K block: b128 loads + b16x2
+    # pair (or, at BV=32, b64 4-token) scatter, so GEMM2's A frag is a b64.
     LDS_KP_PANEL_ELEMS = 64 * BT
     LDS_KP_ELEMS = NUM_K_BLOCKS * LDS_KP_PANEL_ELEMS
     # h_state as GEMM1's A operand: cell (k_group G, v) = 4 consecutive K of one
-    # V column, at G*BV + (v ^ ((G >> 1) & 15)); the XOR keeps the MFMA operand
-    # read, the accumulator write and the [V][K] snapshot copy-out (16 lanes of
-    # one V row over 16 k_group pairs) all bank-conflict free.
+    # V column, at G*BV + (v ^ (((v >> 4) & 3) << 2) ^ ((G >> 1) & 15)); the
+    # XORs keep the (V-permuted) MFMA operand read, the accumulator write and
+    # the [V][K] snapshot copy-out (16 lanes of one V row over 16 k_group
+    # pairs) all bank-conflict free. The 16-block XOR is the identity at BV=16.
     HP_CELLS = (K // 4) * BV
     # gated v_new as GEMM2's B operand: cell (token_group, v) = 4 consecutive
-    # tokens of one V column; v is XORed with token_group & 3 so the 2-byte
-    # scatter from GEMM1's token-per-lane layout spreads over all banks.
+    # tokens of one V column; v is XORed with token_group & 3 and with its
+    # 16-block index (bits 2..3) so the 2-byte scatter from GEMM1's
+    # token-per-lane layout spreads over all banks.
     GV_CELLS = (BT // 4) * BV
 
     # w as GEMM1's B operand, one [16 tokens][K] panel per token group (only
@@ -312,10 +355,12 @@ def compile_chunk_gated_delta_h_opt(
         sGV1 = lds.gv.view(fx.make_layout((GV_CELLS * 4, 1), (1, 1)))
 
         # GEMM2 A -- k panels as (64, BT), one panel being k^T of a 64-K block:
-        # [64][BT] row-major + S<2,2,8> + S<4,2,4>, the layout form of HIP's
-        # ``k_panel_rotating_pair_addr_bytes``. Two swizzles because the store
-        # (K-row bits 3..5) and the MFMA A read (bits 0..3) must both stay
-        # conflict-free, folding six row bits into the four usable bits 3..6.
+        # [64][BT] row-major + KP_SWZ_HI + S<4,2,4>. Two swizzles because the
+        # k store (K-row bits 3..5 vary across a wave) and the MFMA A read
+        # (bits 0..3) must both stay conflict-free: S<4,2,4> spreads row bits
+        # 0..3 over the 4-token groups, S<2,3,7> row bits 4..5 over group bits
+        # 1..2 (HIP's rotating pair S<2,2,8> leaves the b32 pair store 2-way
+        # and the b64 quad store 4-way conflicted).
         def _k_panel_view(kb, group):
             """k panel ``kb`` as (64, (group, BT/group)): same addresses either
             way -- group=4 is the MFMA A operand, group=2 the store pair."""
@@ -324,7 +369,7 @@ def compile_chunk_gated_delta_h_opt(
                 fx.make_composed_layout(
                     fx.static(fx.SwizzleType.get(4, 2, 4)),
                     fx.make_composed_layout(
-                        fx.static(fx.SwizzleType.get(2, 2, 8)),
+                        fx.static(fx.SwizzleType.get(*KP_SWZ_HI)),
                         fx.make_layout((64, (group, BT // group)), (BT, (1, group))),
                     ),
                 ),
@@ -426,6 +471,7 @@ def compile_chunk_gated_delta_h_opt(
         # of one token that a GEMM1 fragment / accumulator lane holds.
         w_view = _gview(w_tensor, w_base, (T_local, K // VEC, VEC), (stride_w, VEC, 1))
         u_view = _gview(v_tensor, v_base, (T_local, V // 4, 4), (stride_v, 4, 1))
+        u8_view = _gview(v_tensor, v_base, (T_local, V // 8, 8), (stride_v, 8, 1))
 
         if const_expr(IS_VARLEN):
             vn_base = (i_h64 * t_flat64 + bos64) * V
@@ -438,6 +484,13 @@ def compile_chunk_gated_delta_h_opt(
             vn_base,
             (T_local, V // 4, 4),
             (V, 4, 1),
+            num_records_bytes=(vn_base + fx.Int64(T_local) * V) * 2,
+        )
+        vn8_view = _gview(
+            v_new_tensor,
+            vn_base,
+            (T_local, V // 8, 8),
+            (V, 8, 1),
             num_records_bytes=(vn_base + fx.Int64(T_local) * V) * 2,
         )
 
@@ -476,26 +529,46 @@ def compile_chunk_gated_delta_h_opt(
             )
 
         # Per-lane coordinates. GEMM1 runs transposed (b_v^T = h^T w^T): lane
-        # (q, n) of token group wt owns token wt*16+n and V columns mt*16 + 4q +
-        # [0,4), so u / v_new move as one 8-byte vector per tile. GEMM2 keeps K
-        # rows split across groups: lane (q, n) owns K = kb*64 + wt*16 + 4q +
-        # [0,4) of V column nr*16 + n.
+        # (q, n) of token group wt owns token wt*16+n and, in V tile mt, V
+        # columns q*VW + 4*mt + [0,4) with VW = BV/4, i.e. VW contiguous columns
+        # per token -- u / v_new move as BV/32 dwordx4 (one dwordx2 at BV=16)
+        # instead of BV/16 dwordx2. Tile row r (A operand lane n = r) is V
+        # column (r // 4)*VW + 4*mt + r % 4. The permutation only regroups the
+        # independent output columns, every accumulator keeps its K order.
+        # GEMM2 keeps K rows split across groups: lane (q, n) owns K = kb*64 +
+        # wt*16 + 4q + [0,4) of V column nr*16 + n.
         tok_loc = wt * 16 + lane_n
         kgrp = wt * 4 + lane_q  # this lane's k_group inside a 64-K block
-        uv_grp = i_v * (BV // 4) + lane_q  # first V group of this lane (+ 4*mt)
+        VW = 4 * N_REPEAT
+        uv_grp = i_v * (BV // 4) + lane_q  # BV=16: the lane's 4-wide V group
+        uv8_grp = i_v * (BV // 8) + lane_q * (VW // 8)  # BV>=32: first 8-wide group
+        g1_v = (lane_n // 4) * VW + lane_n % 4  # + 4*mt: GEMM1 A row's V column
         # w panel of this token group; GEMM1 B read of token lane_n.
         wp_base = wt * 16 * (K // 4)
         wp_r_cell = [
             wp_base + lane_n * (K // 4) + ((kt * 4 + lane_q) ^ lane_n)
             for kt in range(K_TILES)
         ]
-        gv_r_base = lane_q * BV + (lane_n ^ lane_q)  # + kt*4*BV + nr*16
+        # gv cell (token group tg, V column v) at tg*BV + (v ^ (tg & 3) ^
+        # (((v >> 4) & 3) << 2)); GEMM2's B read of V column nr*16 + n.
+        gv_r_cells = [
+            lane_q * BV + nr * 16 + ((lane_n ^ lane_q) ^ (4 * (nr & 3)))
+            for nr in range(N_REPEAT)
+        ]  # + kt*4*BV
         gv_tg = wt * 4 + lane_n // 4
         k_vec_group_pf = lane & 7
         k_row_base_pf = k_vec_group_pf * 8
         k_pair_col_pf = wt * 8 + (lane >> 3)
         k_t0_pf = k_pair_col_pf * 2
         k_t1_pf = k_t0_pf + 1
+        # Quad k staging (QUAD_K_STORES): wave wt owns 64-K block wt // 2 and
+        # token quads (wt % 2)*8 + lane // 8 (tokens 4*quad + [0,4)); lane % 8
+        # picks the 8-K group, so every dwordx4 load row is 128 contiguous bytes
+        # and every K row of the quad goes out as one b64 4-token group.
+        kq_oct = lane & 7
+        kq_quad = (wt % 2) * 8 + (lane >> 3)
+        kq_row0 = (wt // 2) * 64 + kq_oct * 8
+        kq_col = (wt // 2) * 8 + kq_oct
         H_ACC_ELEMS = N_REPEAT * 4
 
         # The [V, K] state cell shared by the h0 load and the ht store.
@@ -509,19 +582,48 @@ def compile_chunk_gated_delta_h_opt(
             kb = role
             sK = _k_panel_view(kb, 4)
             sKw = [_k_panel_view(j, 2) for j in range(NUM_K_BLOCKS)]
-            # hp cells: write G = kb*16 + kgrp, read G = kt*4 + lane_q; (G >> 1)
-            # & 15 folds to per-lane constants, XORed into the 16-wide V index.
-            hp_w_cell = (kb * 16 + kgrp) * BV + (
-                lane_n ^ ((kb * 8 + kgrp // 2) & 15)
-            )  # + nr*16
-            hp_r_cell = [
-                (kt * 4 + lane_q) * BV + (lane_n ^ (kt * 2 + lane_q // 2))
+            # Both 64-K panels as one (K, (4, BT/4)) view for the quad store:
+            # panel kb holds K rows kb*64 + [0,64) (the swizzles only touch row
+            # bits 0..5).
+            sKq = fx.make_view(
+                lds.kp.ptr,
+                fx.make_composed_layout(
+                    fx.static(fx.SwizzleType.get(4, 2, 4)),
+                    fx.make_composed_layout(
+                        fx.static(fx.SwizzleType.get(*KP_SWZ_HI)),
+                        fx.make_layout((K, (4, BT // 4)), (BT, (1, 4))),
+                    ),
+                ),
+            )
+            # hp cells (G, v) (layout at HP_CELLS): write G = kb*16 + kgrp, read
+            # G = kt*4 + lane_q; (G >> 1) & 15 folds to per-lane constants.
+            def _hp_v(v):
+                return v ^ (((v >> 4) & 3) << 2)
+
+            hp_w_cells = [
+                (kb * 16 + kgrp) * BV
+                + nr * 16
+                + ((lane_n ^ ((kb * 8 + kgrp // 2) & 15)) ^ (4 * (nr & 3)))
+                for nr in range(N_REPEAT)
+            ]
+            hp_r_cells = [
+                [
+                    (kt * 4 + lane_q) * BV
+                    + (_hp_v(g1_v + 4 * mt) ^ ((kt * 2 + lane_q // 2) & 15))
+                    for mt in range(N_REPEAT)
+                ]
                 for kt in range(K_TILES)
-            ]  # + mt*16
-            gv_w_base = [
-                (gv_tg * BV + lane_q * 4 + (j ^ (lane_n // 4))) * 4 + lane_n % 4
-                for j in range(4)
-            ]  # + mt*64
+            ]
+
+            # Gated-v_new scatter: element (token, V column q*VW + 4*mt + j).
+            def _gv_w_cell(mt, j):
+                v = lane_q * VW + 4 * mt + j
+                vs = (v ^ (lane_n // 4)) ^ (((v >> 4) & 3) << 2)
+                return (gv_tg * BV + vs) * 4 + lane_n % 4
+
+            gv_w_cells = [
+                [_gv_w_cell(mt, j) for j in range(4)] for mt in range(N_REPEAT)
+            ]
             # w loads: token 4j + lane_q of the group, 8 K at 8*lane_n.
             w_tok = [j * 4 + lane_q for j in range(4)]
             wp_w_cell = [
@@ -535,7 +637,10 @@ def compile_chunk_gated_delta_h_opt(
             # 2*lane_n, 2*lane_n + 1 of that V row; 16 rows per pass.
             snap_row = [s * 16 + wt * 4 + lane // 16 for s in range(N_REPEAT)]
             snap_cell = [
-                [(2 * lane_n + h) * BV + (snap_row[s] ^ lane_n) for h in range(2)]
+                [
+                    (2 * lane_n + h) * BV + ((snap_row[s] ^ (4 * (s & 3))) ^ lane_n)
+                    for h in range(2)
+                ]
                 for s in range(N_REPEAT)
             ]
 
@@ -567,7 +672,7 @@ def compile_chunk_gated_delta_h_opt(
 
             # -- Per-chunk operand loads. Each is issued one chunk ahead and
             # rides the loop-carried state, so a whole chunk-step hides it.
-            def _load_k(chunk_i32):
+            def _load_k_pair(chunk_i32):
                 """Token pair (t0, t1) x 8 K per 64-K block, for the kp scatter."""
                 safe_t0 = _clamp_row(chunk_i32 * BT + k_t0_pf)
                 safe_t1 = _clamp_row(chunk_i32 * BT + k_t1_pf)
@@ -592,7 +697,34 @@ def compile_chunk_gated_delta_h_opt(
                     )
                 return _concat(parts)
 
-            def _store_k(k_vec):
+            def _load_k_quad(chunk_i32):
+                """Tokens 4*quad + [0,4) x the lane's 8 K, for the quad store."""
+                return _concat(
+                    [
+                        _load_vec(
+                            cp_bf16x8,
+                            fx.slice(
+                                k_view,
+                                (_clamp_row(chunk_i32 * BT + kq_quad * 4 + d), kq_col, None),
+                            ),
+                            VEC,
+                            fx.BFloat16,
+                        )
+                        for d in range(4)
+                    ]
+                )
+
+            def _store_k_quad(k_vec):
+                parts = _split(k_vec, VEC)
+                for i in range_constexpr(VEC):
+                    _lds_write_x4(
+                        fx.slice(sKq, (kq_row0 + i, (None, kq_quad))),
+                        fx.Vector.from_elements(
+                            [parts[d][i] for d in range(4)], dtype=fx.BFloat16
+                        ),
+                    )
+
+            def _store_k_pair(k_vec):
                 parts = _split(k_vec, VEC)
                 for j in range_constexpr(NUM_K_BLOCKS):
                     kvec_t0, kvec_t1 = parts[2 * j], parts[2 * j + 1]
@@ -600,6 +732,9 @@ def compile_chunk_gated_delta_h_opt(
                         _k_panel_store_pair(
                             j, k_row_base_pf + i, k_pair_col_pf, kvec_t0[i], kvec_t1[i]
                         )
+
+            _load_k = _load_k_quad if QUAD_K_STORES else _load_k_pair
+            _store_k = _store_k_quad if QUAD_K_STORES else _store_k_pair
 
             def _load_w(chunk_i32):
                 """The token group's w rows, 4 rows x 256 B per dwordx4."""
@@ -631,16 +766,20 @@ def compile_chunk_gated_delta_h_opt(
             # set 1 only needs the latter for the decay.
             def _load_ug(chunk_i32):
                 row = _clamp_row(chunk_i32 * BT + tok_loc)
-                if const_expr(gemm1):
+                if const_expr(gemm1 and N_REPEAT == 1):
+                    u_vec = _load_vec(
+                        cp_bf16x4, fx.slice(u_view, (row, uv_grp, None)), 4, fx.BFloat16
+                    )
+                elif const_expr(gemm1):
                     u_vec = _concat(
                         [
                             _load_vec(
-                                cp_bf16x4,
-                                fx.slice(u_view, (row, uv_grp + mt * 4, None)),
-                                4,
+                                cp_bf16x8,
+                                fx.slice(u8_view, (row, uv8_grp + c, None)),
+                                8,
                                 fx.BFloat16,
                             )
-                            for mt in range_constexpr(N_REPEAT)
+                            for c in range_constexpr(VW // 8)
                         ]
                     )
                 else:
@@ -667,12 +806,19 @@ def compile_chunk_gated_delta_h_opt(
             def _store_hp(h_bf16):
                 for nr in range_constexpr(N_REPEAT):
                     _lds_write_x4(
-                        fx.slice(sHP, (hp_w_cell + nr * 16, None)), h_bf16[nr]
+                        fx.slice(sHP, (hp_w_cells[nr], None)), h_bf16[nr]
                     )
 
-            # h -> GEMM1 operand panel, every wave its own K rows.
+            # h -> GEMM1 operand panel, every wave its own K rows. At BV=16 the
+            # per-lane replay of the 4-value store is short enough to be
+            # if-converted into always-run selects, so it takes the wave-
+            # uniform branch instead (which costs a probe/ballot round trip at
+            # larger BV, where the per-lane replay is a real skip branch).
             def _stage_h():
-                _emit_bf16(list(h_acc), _store_hp)
+                if const_expr(N_REPEAT == 1):
+                    _store_hp(_bf16_values(list(h_acc)))
+                else:
+                    _emit_bf16(list(h_acc), _store_hp)
 
             c_zero = fx.Int64(0)
             c_one = fx.Int64(1)
@@ -775,7 +921,7 @@ def compile_chunk_gated_delta_h_opt(
                     for kt in range_constexpr(K_TILES):
                         for mt in range_constexpr(N_REPEAT):
                             a_frag = _lds_read_x4(
-                                fx.slice(sHP, (hp_r_cell[kt] + mt * 16, None))
+                                fx.slice(sHP, (hp_r_cells[kt][mt], None))
                             )
                             bv[mt] = _mfma(a_frag, b_frags[kt], bv[mt])
 
@@ -796,20 +942,29 @@ def compile_chunk_gated_delta_h_opt(
                     gated_vals = [vn * gate for vn in vn_vals]
 
                     def _store_vn_gv(cvt, tok_abs=tok_abs):
-                        if const_expr(SAVE_NEW_VALUE):
-                            for mt in range_constexpr(N_REPEAT):
+                        if const_expr(SAVE_NEW_VALUE and N_REPEAT == 1):
+                            _store_vec(
+                                cp_bf16x4,
+                                fx.slice(vn_view, (tok_abs, uv_grp, None)),
+                                cvt[1],
+                                4,
+                                fx.BFloat16,
+                            )
+                        elif const_expr(SAVE_NEW_VALUE):
+                            vn_all = _concat(cvt[N_REPEAT:])
+                            for c in range_constexpr(VW // 8):
                                 _store_vec(
-                                    cp_bf16x4,
-                                    fx.slice(vn_view, (tok_abs, uv_grp + mt * 4, None)),
-                                    cvt[N_REPEAT + mt],
-                                    4,
+                                    cp_bf16x8,
+                                    fx.slice(vn8_view, (tok_abs, uv8_grp + c, None)),
+                                    vn_all.shuffle(vn_all, list(range(8 * c, 8 * c + 8))),
+                                    8,
                                     fx.BFloat16,
                                 )
                         for mt in range_constexpr(N_REPEAT):
                             for j in range_constexpr(4):
                                 _store_vec(
                                     cp_lds_x1,
-                                    fx.slice(sGV1, (gv_w_base[j] + mt * 64, None)),
+                                    fx.slice(sGV1, (gv_w_cells[mt][j], None)),
                                     cvt[mt][j],
                                     1,
                                     fx.BFloat16,
@@ -863,7 +1018,7 @@ def compile_chunk_gated_delta_h_opt(
                 for nr in range_constexpr(N_REPEAT):
                     for kt in range_constexpr(BT_TILES):
                         b_frag = _lds_read_x4(
-                            fx.slice(sGV4, (gv_r_base + (kt * 4 * BV + nr * 16), None))
+                            fx.slice(sGV4, (gv_r_cells[nr] + kt * 4 * BV, None))
                         )
                         h_acc[nr] = _mfma(a_frags[kt], b_frag, h_acc[nr])
 

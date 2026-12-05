@@ -13,6 +13,15 @@ import triton
 import triton.language as tl
 
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.device_info import get_num_xcds
+
+try:
+    from triton.experimental import gluon
+    from triton.experimental.gluon import language as gl
+
+    _GLUON_OK = True
+except ImportError:  # Triton without Gluon: the Triton kernels serve every case
+    _GLUON_OK = False
 
 from ..gated_delta_rule_utils import (
     IS_NVIDIA_HOPPER,
@@ -1044,6 +1053,169 @@ def chunk_fwd_kernel_o_opt_vk(
     tl.store(p_o, b_o.to(o.dtype.element_ty), mask=m_o)
 
 
+# gfx942 Gluon version of chunk_fwd_kernel_o_opt_vk for the bf16 varlen K=V=128 BT=64 case.
+# Same MFMA (16x16x16 bf16, k_width 4, k order 0..127) and elementwise ops as the Triton
+# kernel above, so the output is bit-identical; the explicit layouts let q feed both dots
+# from one LDS round trip, store o as full rows (dwordx4) and fit 4 waves per SIMD.
+if _GLUON_OK:
+
+    @gluon.jit
+    def _bf16_rne_gl(x):
+        c_7fff = gl.full(x.shape, 0x7FFF, gl.uint32, x.type.layout)
+        c_sel = gl.full(x.shape, 0x07060302, gl.uint32, x.type.layout)
+        c_nan = gl.full(x.shape, 0x7FFF0000, gl.uint32, x.type.layout)
+        y, _ = gl.inline_asm_elementwise(
+            asm="""
+            v_bfe_u32 $1, $3, 16, 1
+            v_bfe_u32 $2, $4, 16, 1
+            v_add3_u32 $1, $3, $1, $5
+            v_add3_u32 $2, $4, $2, $5
+            v_cmp_o_f32 vcc, $3, $3
+            v_cndmask_b32 $1, $9, $1, vcc
+            v_cmp_o_f32 vcc, $4, $4
+            v_cndmask_b32 $2, $9, $2, vcc
+            v_perm_b32 $0, $2, $1, $7
+            s_nop 1
+            """,
+            constraints="=v,=&v,=&v,v,v,s,s,s,s,v,v,~{vcc}",
+            args=[x, c_7fff, c_sel, c_nan],
+            dtype=(gl.bfloat16, gl.uint32),
+            is_pure=True,
+            pack=2,
+        )
+        return y
+
+    @gluon.jit(do_not_specialize=["n_tg"])
+    def chunk_fwd_kernel_o_opt_vk_gfx942(
+        q,
+        k,
+        v,
+        h,
+        g,
+        o,
+        cu_seqlens,
+        sequence_ids,
+        chunk_ids,
+        scale,
+        T_flat,
+        n_tg,
+        H: gl.constexpr,
+        Hg: gl.constexpr,
+        INDEX_STRIDE: gl.constexpr,
+        NUM_XCDS: gl.constexpr,
+        num_warps: gl.constexpr,
+    ):
+        K: gl.constexpr = 128
+        V: gl.constexpr = 128
+        BT: gl.constexpr = 64
+        BK: gl.constexpr = 64
+        blk_q: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [4, 1], [1, 0])
+        blk_k: gl.constexpr = gl.BlockedLayout([8, 1], [8, 8], [1, 4], [0, 1])
+        blk_v: gl.constexpr = gl.BlockedLayout([4, 8], [4, 16], [4, 1], [1, 0])
+        blk_o: gl.constexpr = gl.BlockedLayout([1, 8], [4, 16], [4, 1], [1, 0])
+        # One MFMA layout (warps along V) for q h^T, q k^T and P v: q feeds both K-loop
+        # dots from the same operand registers.
+        mma: gl.constexpr = gl.amd.AMDMFMALayout(
+            version=3, instr_shape=[16, 16, 16], transposed=True, warps_per_cta=[1, 4]
+        )
+        a_op: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mma, k_width=4)
+        b_op: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mma, k_width=4)
+
+        # WG pid runs on XCD pid % NUM_XCDS: give each XCD a contiguous range of the
+        # (chunk, head) list, heads minor, so the GQA heads sharing q/k meet in one L2.
+        pid = gl.program_id(0)
+        n = n_tg * H
+        per_xcd = (n + NUM_XCDS - 1) // NUM_XCDS
+        tall = (n - 1) % NUM_XCDS + 1
+        xcd = pid % NUM_XCDS
+        w = xcd * per_xcd + pid // NUM_XCDS - gl.maximum(xcd - tall, 0)
+        i_tg = w // H
+        i_h = w % H
+        i_n = gl.load(sequence_ids + i_tg * INDEX_STRIDE).to(gl.int32)
+        i_t = gl.load(chunk_ids + i_tg * INDEX_STRIDE).to(gl.int32)
+        bos = gl.load(cu_seqlens + i_n).to(gl.int32)
+        eos = gl.load(cu_seqlens + i_n + 1).to(gl.int32)
+        T = eos - bos
+        t0 = i_t * BT
+        t0_64 = t0.to(gl.int64)
+
+        q_base = q + ((bos * Hg + i_h // (H // Hg)) * K) + t0_64 * (Hg * K)
+        k_base = k + ((bos * Hg + i_h // (H // Hg)) * K) + t0_64 * (Hg * K)
+        v_base = v + ((i_h * T_flat + bos) * V).to(gl.int64) + t0_64 * V
+        o_base = o + ((bos * H + i_h) * V).to(gl.int64) + t0_64 * (H * V)
+        h_base = h + (i_tg * H + i_h).to(gl.int64) * (V * K)
+        g_base = g + (i_h * T_flat + bos).to(gl.int64)
+
+        # Rows past the sequence end read a clamped in-sequence row for q/k/g (they only
+        # reach masked or unstored outputs); v keeps the zero fill.
+        rq = gl.arange(0, BT, layout=gl.SliceLayout(1, blk_q))
+        cq = gl.arange(0, BK, layout=gl.SliceLayout(0, blk_q))
+        rq = gl.minimum(t0 + rq, T - 1) - t0
+        rk = gl.arange(0, BK, layout=gl.SliceLayout(1, blk_k))
+        ck = gl.arange(0, BT, layout=gl.SliceLayout(0, blk_k))
+        ck = gl.minimum(t0 + ck, T - 1) - t0
+        rh = gl.arange(0, V, layout=gl.SliceLayout(1, blk_q))
+        rv = gl.arange(0, BT, layout=gl.SliceLayout(1, blk_v))
+        cv = gl.arange(0, V, layout=gl.SliceLayout(0, blk_v))
+
+        b_o = gl.zeros([BT, V], gl.float32, mma)
+        b_A = gl.zeros([BT, BT], gl.float32, mma)
+        for i_k in range(K // BK):
+            b_q = gl.amd.cdna3.buffer_load(
+                q_base, rq[:, None] * (Hg * K) + (i_k * BK + cq)[None, :]
+            )
+            b_k = gl.amd.cdna3.buffer_load(
+                k_base, (i_k * BK + rk)[:, None] + ck[None, :] * (Hg * K)
+            )
+            b_h = gl.amd.cdna3.buffer_load(h_base, rh[:, None] * K + (i_k * BK + cq)[None, :])
+            h_b = gl.convert_layout(gl.permute(b_h, (1, 0)), b_op)
+            q_a = gl.convert_layout(b_q, a_op)
+            b_o = gl.amd.cdna3.mfma(q_a, h_b, b_o)
+            b_A = gl.amd.cdna3.mfma(q_a, gl.convert_layout(b_k, b_op), b_A)
+
+        ro = gl.arange(0, BT, layout=gl.SliceLayout(1, mma))
+        co = gl.arange(0, BT, layout=gl.SliceLayout(0, mma))
+        g_r = gl.amd.cdna3.buffer_load(g_base, gl.minimum(t0 + ro, T - 1))
+        g_c = gl.amd.cdna3.buffer_load(g_base, gl.minimum(t0 + co, T - 1))
+        b_o = b_o * gl.exp2(g_r)[:, None]
+        b_A = b_A * gl.exp2(g_r[:, None] - g_c[None, :])
+        # For stored rows (o_t < T) the causal test alone implies the column is in range.
+        b_A = gl.where(ro[:, None] >= co[None, :], b_A, 0.0)
+
+        b_v = gl.amd.cdna3.buffer_load(
+            v_base, rv[:, None] * V + cv[None, :], mask=(t0 + rv < T)[:, None], other=0.0
+        )
+        p_a = gl.convert_layout(_bf16_rne_gl(b_A), a_op)
+        b_pv = gl.amd.cdna3.mfma(
+            p_a, gl.convert_layout(b_v, b_op), gl.zeros([BT, V], gl.float32, mma)
+        )
+        b_o = gl.fma(b_o, scale, b_pv * scale)
+
+        out = gl.convert_layout(_bf16_rne_gl(b_o), blk_o)
+        ro2 = gl.arange(0, BT, layout=gl.SliceLayout(1, blk_o))
+        co2 = gl.arange(0, V, layout=gl.SliceLayout(0, blk_o))
+        gl.amd.cdna3.buffer_store(
+            out, o_base, ro2[:, None] * (H * V) + co2[None, :], mask=(t0 + ro2 < T)[:, None]
+        )
+
+
+def _use_gfx942_gluon_o(q, k, v, o, h, g, cu_seqlens, chunk_size, use_exp2):
+    return (
+        _GLUON_OK
+        and _IS_GFX942
+        and cu_seqlens is not None
+        and g is not None
+        and use_exp2
+        and chunk_size == 64
+        and q.shape[0] == 1
+        and q.shape[-1] == 128
+        and v.shape[-1] == 128
+        and all(t.dtype == torch.bfloat16 for t in (q, k, v, o, h))
+        and g.dtype == torch.float32
+        and all(t.is_contiguous() for t in (q, k, v, o, h, g))
+    )
+
+
 def chunk_fwd_o_opt_vk(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1124,6 +1296,29 @@ def chunk_fwd_o_opt_vk(
         scale = k.shape[-1] ** -0.5
 
     # o = v.new_empty(B, T, H, V)
+
+    if _use_gfx942_gluon_o(q, k, v, o, h, g, cu_seqlens, chunk_size, use_exp2):
+        chunk_fwd_kernel_o_opt_vk_gfx942[(NT * H,)](
+            q,
+            k,
+            v,
+            h,
+            g,
+            o,
+            kernel_cu_seqlens,
+            sequence_ids,
+            chunk_ids,
+            scale,
+            T_flat,
+            NT,
+            H=H,
+            Hg=Hg,
+            INDEX_STRIDE=index_stride,
+            NUM_XCDS=get_num_xcds(),
+            num_warps=4,
+            waves_per_eu=4,
+        )
+        return o
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)
