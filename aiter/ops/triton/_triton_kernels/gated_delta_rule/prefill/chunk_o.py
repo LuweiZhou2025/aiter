@@ -823,14 +823,25 @@ def chunk_fwd_o_opt(
 # =====================================================================
 
 
-@triton.heuristics(
-    {
-        "USE_G": lambda args: args["g"] is not None,
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)
-@triton.autotune(
-    configs=[
+_IS_GFX942 = arch_info.get_arch() == "gfx942"
+# gfx942 has no f32->bf16 instruction; _f32_to_bf16_rne hand-packs the RNE result.
+_BF16_RNE_ASM = tl.constexpr(_IS_GFX942)
+
+
+def _chunk_fwd_o_opt_vk_configs():
+    if _IS_GFX942:
+        # Pinned full-V tiles (autotune picks were noisy on shared GPUs). For bf16,
+        # 16x16x16 MFMAs keep the k order of 32x32x8 (bit-identical) and need ~120
+        # instead of 142 VGPRs (4 instead of 3 waves per SIMD).
+        return [
+            triton.Config(
+                {"BK": 64, "BV": 128, "matrix_instr_nonkdim": nonkdim},
+                num_warps=4,
+                num_stages=1,
+            )
+            for nonkdim in (16, 32)
+        ]
+    return [
         triton.Config(
             {"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages
         )
@@ -839,14 +850,60 @@ def chunk_fwd_o_opt(
         for num_warps in NUM_WARPS
         for num_stages in [2, 3, 4]
     ]
-    # gfx942: BKV_LIST stops at 64 (64 KB LDS), which splits V and recomputes q.k^T per
-    # V tile; a full-V single-stage tile still fits and is ~30% faster there.
-    + (
-        [triton.Config({"BK": 64, "BV": 128}, num_warps=4, num_stages=1)]
-        if arch_info.get_arch() == "gfx942"
-        else []
-    ),
+
+
+def _chunk_fwd_o_opt_vk_prune(configs, named_args, **kwargs):
+    nonkdims = {c.kwargs.get("matrix_instr_nonkdim") for c in configs}
+    if nonkdims != {16, 32}:
+        return configs
+    # fp16 keeps the 32x32x8 tile: LLVM fuses f16 downcasts into v_fma_mix differently
+    # per tile shape, which would change the rounding of a few elements.
+    q = named_args["q"] if "q" in named_args else kwargs["q"]
+    want = 16 if q.dtype == torch.bfloat16 else 32
+    return [c for c in configs if c.kwargs.get("matrix_instr_nonkdim") == want]
+
+
+@triton.jit
+def _f32_to_bf16_rne(x):
+    # Bit-identical to x.to(tl.bfloat16) (RNE, NaN -> 0x7FFF). Per pair of elements:
+    # bfe/add3 round, cmp_o/cndmask NaN fix, one v_perm packing both high halves
+    # (LLVM shifts each element down and packs the low halves instead). The s_nop
+    # covers the VALU->MFMA operand hazard, which LLVM does not track through asm.
+    c_7fff = tl.full(x.shape, 0x7FFF, tl.uint32)
+    c_sel = tl.full(x.shape, 0x07060302, tl.uint32)
+    c_nan = tl.full(x.shape, 0x7FFF0000, tl.uint32)
+    y, _ = tl.inline_asm_elementwise(
+        asm="""
+        v_bfe_u32 $1, $3, 16, 1
+        v_bfe_u32 $2, $4, 16, 1
+        v_add3_u32 $1, $3, $1, $5
+        v_add3_u32 $2, $4, $2, $5
+        v_cmp_o_f32 vcc, $3, $3
+        v_cndmask_b32 $1, $9, $1, vcc
+        v_cmp_o_f32 vcc, $4, $4
+        v_cndmask_b32 $2, $9, $2, vcc
+        v_perm_b32 $0, $2, $1, $7
+        s_nop 1
+        """,
+        constraints="=v,=&v,=&v,v,v,s,s,s,s,v,v,~{vcc}",
+        args=[x, c_7fff, c_sel, c_nan],
+        dtype=(tl.bfloat16, tl.uint32),
+        is_pure=True,
+        pack=2,
+    )
+    return y
+
+
+@triton.heuristics(
+    {
+        "USE_G": lambda args: args["g"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)
+@triton.autotune(
+    configs=_chunk_fwd_o_opt_vk_configs(),
     key=["H", "K", "V", "BT", "IS_VARLEN"],
+    prune_configs_by={"early_config_prune": _chunk_fwd_o_opt_vk_prune},
     **autotune_cache_kwargs,
 )
 @triton.jit(do_not_specialize=["T", "T_flat"])
@@ -912,22 +969,42 @@ def chunk_fwd_kernel_o_opt_vk(
         else:
             g += ((i_b * H + i_h) * T_flat).to(tl.int64)
 
+    o_i = tl.arange(0, BT)
+    o_t = i_t * BT + o_i
+    m_t = o_t < T
+    # Rows past the sequence end only reach causally masked or unstored outputs, so
+    # q/k/g read a clamped in-sequence row (no masks) instead of a bounds-checked
+    # zero; v keeps the zero fill (0 * v must stay exact).
+    o_r = tl.minimum(o_t, T - 1)
+    # The chunk's first row goes into the 64-bit base pointers of q/k (and v/o below),
+    # like the block pointers' 64-bit offsets, so the int32 element offsets stay
+    # chunk-local for any sequence length.
+    q += (i_t * BT).to(tl.int64) * (Hg * K)
+    k += (i_t * BT).to(tl.int64) * (Hg * K)
+    o_rc = o_r - i_t * BT
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_v = o_v < V
+
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
 
     for i_k in range(tl.cdiv(K, BK)):
-        p_q = tl.make_block_ptr(
-            q, (T, K), (Hg * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
-        )
-        p_k = tl.make_block_ptr(
-            k, (K, T), (1, Hg * K), (i_k * BK, i_t * BT), (BK, BT), (0, 1)
-        )
-        p_h = tl.make_block_ptr(
-            h, (V, K), (K, 1), (i_v * BV, i_k * BK), (BV, BK), (1, 0)
-        )
-        b_q = tl.load(p_q, boundary_check=(0, 1))
-        b_k = tl.load(p_k, boundary_check=(0, 1))
-        b_h = tl.load(p_h, boundary_check=(0, 1))
+        o_k = i_k * BK + tl.arange(0, BK)
+        p_q = q + o_rc[:, None] * (Hg * K) + o_k[None, :]
+        p_k = k + o_k[:, None] + o_rc[None, :] * (Hg * K)
+        p_h = h + o_v[:, None] * K + o_k[None, :]
+        if K % BK == 0:
+            b_q = tl.load(p_q)
+            b_k = tl.load(p_k)
+            if V % BV == 0:
+                b_h = tl.load(p_h)
+            else:
+                b_h = tl.load(p_h, mask=m_v[:, None], other=0)
+        else:
+            m_k = o_k < K
+            b_q = tl.load(p_q, mask=m_k[None, :], other=0)
+            b_k = tl.load(p_k, mask=m_k[:, None], other=0)
+            b_h = tl.load(p_h, mask=m_v[:, None] & m_k[None, :], other=0)
 
         # K6 requires matching tl.dot operand dtypes. This handles every
         # supported input/snapshot combination (FP16/BF16 input with
@@ -937,8 +1014,7 @@ def chunk_fwd_kernel_o_opt_vk(
         b_A = tl.dot(b_q, b_k, acc=b_A)
 
     if USE_G:
-        p_g = tl.make_block_ptr(g, (T,), (1,), (i_t * BT,), (BT,), (0,))
-        b_g = tl.load(p_g, boundary_check=(0,))
+        b_g = tl.load(g + o_r)
         if USE_EXP2:
             b_o = b_o * tl.math.exp2(b_g)[:, None]
             b_A = b_A * tl.math.exp2(b_g[:, None] - b_g[None, :])
@@ -946,19 +1022,26 @@ def chunk_fwd_kernel_o_opt_vk(
             b_o = b_o * exp(b_g)[:, None]
             b_A = b_A * exp(b_g[:, None] - b_g[None, :])
 
-    o_t = i_t * BT + tl.arange(0, BT)
-    m_t = o_t < T
-    m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
-    b_A = tl.where(m_A, b_A, 0)
+    # For stored rows (o_t < T) the causal test alone implies the column is in range.
+    b_A = tl.where(o_i[:, None] >= o_i[None, :], b_A, 0)
 
-    p_v = tl.make_block_ptr(v, (T, V), (V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0))
-    p_o = tl.make_block_ptr(
-        o, (T, V), (H * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
-    )
-    b_v = tl.load(p_v, boundary_check=(0, 1))
+    v += (i_t * BT).to(tl.int64) * V
+    o += (i_t * BT).to(tl.int64) * (H * V)
+    p_v = v + o_i[:, None] * V + o_v[None, :]
+    p_o = o + o_i[:, None] * (H * V) + o_v[None, :]
+    if V % BV == 0:
+        m_o = m_t[:, None]
+    else:
+        m_o = m_t[:, None] & m_v[None, :]
+    b_v = tl.load(p_v, mask=m_o, other=0)
 
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
-    tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
+    if _BF16_RNE_ASM and b_v.dtype == tl.bfloat16:
+        b_p = _f32_to_bf16_rne(b_A)
+    else:
+        b_p = b_A.to(b_v.dtype)
+    # Explicit fma: the contraction LLVM picked for `b_o * scale + dot * scale`.
+    b_o = tl.fma(b_o, scale, tl.dot(b_p, b_v) * scale)
+    tl.store(p_o, b_o.to(o.dtype.element_ty), mask=m_o)
 
 
 def chunk_fwd_o_opt_vk(

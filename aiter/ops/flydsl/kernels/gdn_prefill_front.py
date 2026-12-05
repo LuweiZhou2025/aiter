@@ -12,6 +12,22 @@ per-token L2 norm is a DPP all-reduce. Numerics follow the Triton kernels: produ
 rounded to bf16, accumulated in fp32, SiLU, rounded to bf16, then y / sqrt(sum y^2 + eps).
 The chunk-0 workgroup of a sequence reads the initial conv state (when has_initial_state)
 and writes the final conv state (raw inputs of the last 3 tokens), like the Triton kernel.
+
+The kernel is VALU-issue bound (v_exp / v_rcp of the SiLU alone are a third of it), so
+the arithmetic runs on channel pairs in gfx942's packed fp32 (v_pk_mul / v_pk_fma /
+v_pk_add) and every step is bit-identical to the scalar formulation above:
+  * bf16(x * w) is a Veltkamp split with the 2^16 + 1 factor folded into the weight
+    (w * 65537 is exact) and the residual from one fma: 3 packed ops per 2 products;
+  * per-sequence buffer descriptors bound the token rows: rows before / after the
+    sequence read as 0 and stores past it are dropped (no clamps, no per-token branches);
+  * fp32 -> bf16 RNE is integer bfe + add3 with one v_perm per output pair;
+  * v heads skip the L2 norm; q/k heads use fused DPP adds and the exact sqrt without
+    its denormal rescale (the argument is >= eps);
+  * conv + SiLU of a token is shared code and only its epilogue branches on the
+    (uniform) head kind, which keeps the allocation at 168 VGPRs (3 waves per SIMD).
+w * 65537 overflows for |w| > 2^111: a wave holding such (or NaN) weights runs the
+reference product rounding instead. Only NaN sign / payload bits can differ from the
+scalar formulation (LLVM may commute operands of the NaN-producing ops).
 """
 
 import functools
@@ -20,9 +36,10 @@ import math
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
+from flydsl._mlir.dialects import arith as mlir_arith
 from flydsl._mlir.dialects import llvm, scf
 from flydsl._mlir.dialects import vector as mlir_vector
-from flydsl.expr import range_constexpr
+from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels import buffer_ops
@@ -35,31 +52,32 @@ _LANES_PER_TOK = _D // _OCT  # 16 (one DPP row)
 _NT = 256
 _TG = 8  # tokens per thread
 _CHUNK = (_NT // _LANES_PER_TOK) * _TG  # 128
+_ROWS = _TG + 3  # token rows a thread reads (3-token causal halo)
+_VELTKAMP = 65537.0  # 2^16 + 1: splits an fp32 into its bf16-rounded high part
+_HI16 = -65536  # 0xFFFF0000
+_PACK_HI16_SEL = 0x07060302  # v_perm_b32: high halves of (src_lo, src_hi) -> one word
+_DPP_ROW16 = (177, 78, 0x141, 0x140)  # xor1, xor2, half_mirror, mirror
 
 
-def _dpp_f32(src, ctrl):
-    i = fx.Float32(src).bitcast(fx.Int32)
+def _dpp_add(x, ctrl):
+    """x + x[lane'] in a 16-lane row as one v_add_f32_dpp (undef old + bound_ctrl let
+    LLVM fold the DPP move)."""
+    i = fx.Float32(x).bitcast(fx.Int32)
     r = llvm.call_intrinsic(
         fx.Int32.ir_type,
         "llvm.amdgcn.update.dpp.i32",
         [
-            fx.Int32(i).ir_value(),
+            llvm.UndefOp(fx.Int32.ir_type).result,
             fx.Int32(i).ir_value(),
             fx.Int32(ctrl).ir_value(),
             fx.Int32(0xF).ir_value(),
             fx.Int32(0xF).ir_value(),
-            fx.Boolean(False).ir_value(),
+            fx.Boolean(True).ir_value(),
         ],
         [],
         [],
     )
-    return fx.Int32(r).bitcast(fx.Float32)
-
-
-def _row16_sum(x):
-    for ctrl in (177, 78, 0x141, 0x140):  # xor1, xor2, half_mirror, mirror
-        x = fx.Float32(x) + _dpp_f32(x, ctrl)
-    return x
+    return fx.Float32(x) + fx.Int32(r).bitcast(fx.Float32)
 
 
 def _sload_i32(mem, elem_idx):
@@ -72,31 +90,148 @@ def _elems(vec, n):
     return [fx.Float32(mlir_vector.ExtractOp(_to_raw(vec), [], [i]).result) for i in range(n)]
 
 
-def _bf16_round(x):
-    """Round-to-nearest-even to bf16, kept in f32 (finite inputs): bfe + add3 + and."""
-    b = fx.Float32(x).bitcast(fx.Int32)
-    lsb = (b >> fx.Int32(16)) & fx.Int32(1)
-    r = (b + fx.Int32(0x7FFF) + lsb) & fx.Int32(-65536)
-    return r.bitcast(fx.Float32)
+def _rsrc_at(addr, nbytes):
+    """Buffer descriptor at i64 address ``addr`` covering ``nbytes``: the hardware returns
+    0 for loads and drops stores outside it."""
+    return buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=_to_raw(fx.Int64(nbytes)))
 
 
-def _bf16_round_product(p):
-    """RNE to bf16 of an exact bf16 x bf16 product via Veltkamp splitting (pure FP, so
-    it packs into v_pk_mul/v_pk_add_f32); bit-identical to RNE for such products."""
-    c = fx.Float32(p) * fx.Float32(65537.0)
-    return c - (c - fx.Float32(p))
+def _ld16(rsrc, byte_off):
+    """16 B buffer load as 4 dwords."""
+    return fx.Vector(
+        rocdl.raw_ptr_buffer_load(T.vec(4, T.i32), rsrc, _to_raw(fx.Int32(byte_off)), _to_raw(fx.Int32(0)))
+    )
+
+
+def _st16(words, rsrc, byte_off):
+    vec = fx.Vector.from_elements(words, dtype=fx.Int32)
+    buffer_ops.buffer_store(_to_raw(vec), rsrc, _to_raw(fx.Int32(byte_off)), offset_is_bytes=True)
+
+
+def _bf16_half(d, h):
+    """fp32 bits of bf16 element ``h`` (0 = low half) of dword ``d``."""
+    d = fx.Int32(d)
+    return d << fx.Int32(16) if h == 0 else d & fx.Int32(_HI16)
+
+
+def _pair(lo_bits, hi_bits):
+    return fx.Vector.from_elements([lo_bits, hi_bits], dtype=fx.Int32).bitcast(fx.Float32)
+
+
+def _unpack_row(row):
+    """16 B of bf16 -> 4 fp32 channel pairs (2p, 2p+1), exact."""
+    return [_pair(_bf16_half(row[p], 0), _bf16_half(row[p], 1)) for p in range(4)]
+
+
+def _rne_bits(f):
+    """fp32 -> bf16 RNE carried in the high half (low half is garbage): bfe + add3."""
+    b = fx.Float32(f).bitcast(fx.Int32)
+    return b + fx.Int32(0x7FFF) + ((b >> fx.Int32(16)) & fx.Int32(1))
+
+
+def _pack_rne(v):
+    """RNE of an fp32 pair packed into one bf16x2 word."""
+    return fx.Int32(rocdl.perm_b32(_rne_bits(v[1]), _rne_bits(v[0]), _PACK_HI16_SEL))
 
 
 def _exp2(x):
-    from flydsl.expr import rocdl
-
     return fx.Float32(rocdl.exp2(T.f32, _to_raw(fx.Float32(x))))
 
 
 def _rcp(x):
-    from flydsl.expr import rocdl
-
     return fx.Float32(rocdl.rcp(T.f32, _to_raw(fx.Float32(x))))
+
+
+def _map2(fn, v):
+    return fx.Vector.from_elements([fn(v[0]), fn(v[1])], dtype=fx.Float32)
+
+
+def _silu(acc):
+    return acc * _map2(_rcp, _map2(_exp2, acc * (-_LOG2E)) + 1.0)
+
+
+def _sqrt_ieee(x):
+    """llvm.sqrt.f32's correctly rounded expansion (v_sqrt_f32 + one-ulp fix-up) without
+    the denormal rescale and the zero / inf passthrough: identical for x >= 2^-96, +inf
+    and NaN, which covers ss + eps."""
+    s = fx.Float32(rocdl.sqrt(T.f32, _to_raw(fx.Float32(x))))
+    sb = s.bitcast(fx.Int32)
+    s_dn = (sb + fx.Int32(-1)).bitcast(fx.Float32)
+    s_up = (sb + fx.Int32(1)).bitcast(fx.Float32)
+    r_dn = fx.Float32(fx.fma(-s_dn, s, x))
+    r_up = fx.Float32(fx.fma(-s_up, s, x))
+    s = (r_dn <= fx.Float32(0.0)).select(s_dn, s)
+    return (r_up > fx.Float32(0.0)).select(s_up, s)
+
+
+def _vselect(cond, a, b):
+    return fx.Vector(mlir_arith.SelectOp(_to_raw(cond), _to_raw(a), _to_raw(b)).result)
+
+
+def _tree_sum(vals):
+    while len(vals) > 1:
+        vals = [vals[i] + vals[i + 1] for i in range(0, len(vals), 2)]
+    return vals[0]
+
+
+def _conv_fast(xr, W, Wv):
+    """Causal conv of one token for the 4 channel pairs; xr = its 4 input rows (oldest
+    first). bf16(x*w) = c + fma(x, w, -c) at tap 0 (never -0, so the sum needs no +0.0
+    start) and c - fma(-x, w, c) after, with c = x * (w * 65537) == (x*w) * 65537."""
+    accs = []
+    for p in range(4):
+        xv = xr[0][p]
+        c = xv * Wv[p][0]
+        acc = c + fx.Vector(fx.fma(xv, W[p][0], -c))
+        for j in range(1, 4):
+            xv = xr[j][p]
+            c = xv * Wv[p][j]
+            acc = acc + (c - fx.Vector(fx.fma(-xv, W[p][j], c)))
+        accs.append(acc)
+    return accs
+
+
+def _qk_words(ys, eps):
+    """bf16 y, y / sqrt(sum_row y^2 + eps), packed."""
+    ym = [_pair(_rne_bits(y[0]) & fx.Int32(_HI16), _rne_bits(y[1]) & fx.Int32(_HI16)) for y in ys]
+    sq = [v * v for v in ym]
+    ss = sq[0][0] + sq[0][1]
+    for c in range(2, _OCT):
+        ss = ss + sq[c // 2][c % 2]
+    for ctrl in _DPP_ROW16:
+        ss = _dpp_add(ss, ctrl)
+    inv = _rcp(_sqrt_ieee(ss + fx.Float32(eps)))
+    invv = fx.Vector.from_elements([inv, inv], dtype=fx.Float32)
+    return [_pack_rne(v * invv) for v in ym]
+
+
+def _conv_ref(xr, W, Wv):
+    """The reference product rounding c' - (c' - x*w), c' = (x*w) * 65537 (any weight)."""
+    accs = []
+    zero2 = fx.Vector.from_elements([fx.Float32(0.0), fx.Float32(0.0)], dtype=fx.Float32)
+    for p in range(4):
+        acc = zero2
+        for j in range(4):
+            prod = xr[j][p] * W[p][j]
+            c = prod * _VELTKAMP
+            acc = acc + (c - (c - prod))
+        accs.append(acc)
+    return accs
+
+
+def _emit_tokens(conv, rows, W, Wv, is_qk, eps, o_seq, ooff, o_rowb):
+    """conv + SiLU of the 8 tokens as shared code; only each token's epilogue branches on
+    the (uniform) head kind, so no row unpack is hoisted above a branch."""
+    xs = [_unpack_row(rows[r]) for r in range(3)]
+    for t in range(_TG):
+        xs.append(_unpack_row(rows[t + 3]))
+        ys = [_silu(a) for a in conv(xs[t:t + 4], W, Wv)]
+        tail_if = scf.IfOp(_to_raw(is_qk), results_=[T.i32] * 4, has_else=True)
+        with ir.InsertionPoint(tail_if.then_block):
+            scf.YieldOp([_to_raw(w) for w in _qk_words(ys, eps)])
+        with ir.InsertionPoint(tail_if.else_block):
+            scf.YieldOp([_to_raw(_pack_rne(y)) for y in ys])
+        _st16([fx.Int32(w) for w in tail_if.results], o_seq, ooff + fx.Int32(t) * o_rowb)
 
 
 @functools.lru_cache(maxsize=None)
@@ -104,6 +239,8 @@ def create_gdn_prefill_front_kernel(num_k_heads: int, num_v_heads: int, l2_eps: 
     H, HV, D = num_k_heads, num_v_heads, _D
     QK_DIM = 2 * H * D
     NG = 2 * H + HV
+    QK_ROW = H * D * 2  # bytes per token of q / k
+    V_ROW = HV * D * 2
     name = f"gdn_prefill_front_h{H}x{HV}_d{D}"
 
     @flyc.kernel(name=name, known_block_size=[_NT, 1, 1])
@@ -127,10 +264,9 @@ def create_gdn_prefill_front_kernel(num_k_heads: int, num_v_heads: int, l2_eps: 
         conv_w = GTensor(conv_w_mem, dtype=T.bf16, shape=(-1,))
 
         tid = fx.thread_idx.x
-        bx = fx.block_idx.x
+        chunk = fx.block_idx.x
         grp = fx.block_idx.y
         seq = fx.block_idx.z
-        chunk = bx
         start = _sload_i32(cu_mem, seq)
         seqlen = _sload_i32(cu_mem, seq + fx.Int32(1)) - start
         slot = _sload_i32(cache_idx_mem, seq)
@@ -138,106 +274,74 @@ def create_gdn_prefill_front_kernel(num_k_heads: int, num_v_heads: int, l2_eps: 
 
         oct_ = tid % fx.Int32(_LANES_PER_TOK)
         tgi = tid // fx.Int32(_LANES_PER_TOK)
-        tok0 = chunk * fx.Int32(_CHUNK) + tgi * fx.Int32(_TG)
+        tok0 = chunk * fx.Int32(_CHUNK) + tgi * fx.Int32(_TG)  # sequence-local
 
         is_q = grp < fx.Int32(H)
-        is_k = (grp >= fx.Int32(H)) & (grp < fx.Int32(2 * H))
         is_qk = grp < fx.Int32(2 * H)
         ch0 = is_qk.select(grp * fx.Int32(D), fx.Int32(QK_DIM) + (grp - fx.Int32(2 * H)) * fx.Int32(D))
         ch = ch0 + oct_ * fx.Int32(_OCT)
+        qk_head_off = (grp % fx.Int32(H)) * fx.Int32(D * 2) + oct_ * fx.Int32(16)
+        v_head_off = (grp - fx.Int32(2 * H)) * fx.Int32(D * 2) + oct_ * fx.Int32(16)
 
         active = (chunk * fx.Int32(_CHUNK) < seqlen) & (slot >= fx.Int32(0))
         act_if = scf.IfOp(_to_raw(active), results_=[], has_else=False)
         with ir.InsertionPoint(act_if.then_block):
-            # conv taps for my 8 channels: w[c*4 + j]
-            wv = []
-            for i in range_constexpr(4):
-                wv += _elems(conv_w.vec_load((ch * fx.Int32(4) + fx.Int32(i * 8),), 8).extf(vec8_f32), 8)
-            # initial conv state of my 8 channels: s[c*3 + k] (48 B, 16 B aligned)
+            # token rows tok0-3 .. tok0+7 of this sequence only: before its start or past
+            # its end they read as +0.0 and only feed tokens that are never stored
+            stride2 = stride_x_tok * fx.Int32(2)
+            x_seq = _rsrc_at(
+                GTensor.get_llvm_ptr(None, x_mem, fx.Int64(start) * fx.Int64(stride2)),
+                fx.Int64(seqlen) * fx.Int64(stride2),
+            )
+            xoff = tok0 * stride2 + ch * fx.Int32(2)
+            rows = [_ld16(x_seq, xoff + fx.Int32(r - 3) * stride2) for r in range_constexpr(_ROWS)]
+            # conv taps of my 8 channels: w[c*4 + j]
+            wl = [_ld16(conv_w.rsrc, ch * fx.Int32(8) + fx.Int32(16 * i)) for i in range_constexpr(4)]
+
+            # the halo rows before the sequence start come from the initial conv state
+            # s[c*3 + k] (only the chunk-0 / token-group-0 lanes read them)
             cs = GTensor(
                 conv_state_mem,
                 dtype=T.bf16,
                 shape=(-1,),
                 static_bytes_offset_i64=fx.Int64(slot) * stride_conv_slot * fx.Int64(2),
             )
-            sv = []
-            for i in range_constexpr(3):
-                sv += _elems(cs.vec_load((ch * fx.Int32(3) + fx.Int32(i * 8),), 8).extf(vec8_f32), 8)
+            vec4_i32 = T.vec(4, T.i32)
+            init_if = scf.IfOp(
+                _to_raw((chunk == fx.Int32(0)) & has_init), results_=[vec4_i32] * 3, has_else=True
+            )
+            with ir.InsertionPoint(init_if.then_block):
+                sw = []
+                for i in range_constexpr(3):
+                    sv = fx.Vector(cs.vec_load((ch * fx.Int32(3) + fx.Int32(i * 8),), 8)).bitcast(fx.Int32)
+                    sw += [sv[q] for q in range(4)]
+                first = tgi == fx.Int32(0)
+                patched = []
+                for k3 in range_constexpr(3):
+                    words = []
+                    for q in range_constexpr(4):
+                        e_lo, e_hi = (2 * q) * 3 + k3, (2 * q + 1) * 3 + k3
+                        h_lo, h_hi = e_lo % 2, e_hi % 2
+                        sel = (2 * h_lo) | ((2 * h_lo + 1) << 8) | ((4 + 2 * h_hi) << 16) | ((5 + 2 * h_hi) << 24)
+                        words.append(fx.Int32(rocdl.perm_b32(sw[e_hi // 2], sw[e_lo // 2], fx.Int32(sel))))
+                    nv = fx.Vector.from_elements(words, dtype=fx.Int32)
+                    patched.append(_to_raw(_vselect(first, nv, rows[k3])))
+                scf.YieldOp(patched)
+            with ir.InsertionPoint(init_if.else_block):
+                scf.YieldOp([_to_raw(rows[k3]) for k3 in range(3)])
+            rows = [fx.Vector(init_if.results[k3]) for k3 in range(3)] + rows[3:]
 
-            # rows tok0-3 .. tok0+TG-1 of the sequence (raw conv input)
-            rows = []
-            last = seqlen - fx.Int32(1)
-            for r in range_constexpr(_TG + 3):
-                ri = tok0 + fx.Int32(r - 3)
-                rc = (ri < fx.Int32(0)).select(fx.Int32(0), (ri > last).select(last, ri))
-                vals = _elems(
-                    x.vec_load(((start + rc) * stride_x_tok + ch,), 8).extf(vec8_f32), 8
-                )
-                if fx.const_expr(r < 3):
-                    # only the very first rows of a sequence can fall before it
-                    before = ri < fx.Int32(0)
-                    new = []
-                    for c in range_constexpr(_OCT):
-                        # ri in {-3,-2,-1} -> state k = 3 + ri
-                        s0, s1, s2 = sv[c * 3 + 0], sv[c * 3 + 1], sv[c * 3 + 2]
-                        init_v = (ri == fx.Int32(-3)).select(
-                            s0, (ri == fx.Int32(-2)).select(s1, s2)
-                        )
-                        init_v = has_init.select(init_v, fx.Float32(0.0))
-                        new.append(before.select(init_v, vals[c]))
-                    vals = new
-                rows.append(vals)
-
-            out_q = GTensor(q_mem, dtype=T.bf16, shape=(-1,))
-            out_k = GTensor(k_mem, dtype=T.bf16, shape=(-1,))
-            out_v = GTensor(v_mem, dtype=T.bf16, shape=(-1,))
-            for t in range_constexpr(_TG):
-                ys = []
-                ss = fx.Float32(0.0)
-                for c in range_constexpr(_OCT):
-                    acc = fx.Float32(0.0)
-                    for j in range_constexpr(4):
-                        acc = acc + _bf16_round_product(rows[t + j][c] * wv[c * 4 + j])
-                    y = _bf16_round(
-                        acc * _rcp(fx.Float32(1.0) + _exp2(-acc * fx.Float32(_LOG2E)))
-                    )
-                    ys.append(y)
-                    ss = ss + y * y
-                ss = _row16_sum(ss)
-                # v heads scale by 1.0 (exact, rounding is then the identity)
-                inv = is_qk.select(_rcp(fx.math.sqrt(ss + fx.Float32(l2_eps))), fx.Float32(1.0))
-                outv = [_bf16_round(ys[c] * inv).bitcast(fx.Int32) for c in range(_OCT)]
-                # values are bf16-exact: pack the high halves pairwise (no NaN handling)
-                words = []
-                for c in range_constexpr(_OCT // 2):
-                    lo = (outv[2 * c] >> fx.Int32(16)) & fx.Int32(0xFFFF)
-                    hi = outv[2 * c + 1] & fx.Int32(-65536)
-                    words.append(_to_raw(hi | lo))
-                ovec = mlir_vector.FromElementsOp(T.vec(4, T.i32), words).result
-                tok = tok0 + fx.Int32(t)
-                gtok = start + tok
-                in_seq = tok < seqlen
-                qk_off = gtok * fx.Int32(H * D) + (grp % fx.Int32(H)) * fx.Int32(D) + oct_ * fx.Int32(_OCT)
-                v_off = gtok * fx.Int32(HV * D) + (grp - fx.Int32(2 * H)) * fx.Int32(D) + oct_ * fx.Int32(_OCT)
-                q_if = scf.IfOp(_to_raw(in_seq & is_q), results_=[], has_else=False)
-                with ir.InsertionPoint(q_if.then_block):
-                    buffer_ops.buffer_store(ovec, out_q.rsrc, qk_off * fx.Int32(2), offset_is_bytes=True)
-                    scf.YieldOp([])
-                k_if = scf.IfOp(_to_raw(in_seq & is_k), results_=[], has_else=False)
-                with ir.InsertionPoint(k_if.then_block):
-                    buffer_ops.buffer_store(ovec, out_k.rsrc, qk_off * fx.Int32(2), offset_is_bytes=True)
-                    scf.YieldOp([])
-                v_if = scf.IfOp(_to_raw(in_seq & (grp >= fx.Int32(2 * H))), results_=[], has_else=False)
-                with ir.InsertionPoint(v_if.then_block):
-                    buffer_ops.buffer_store(ovec, out_v.rsrc, v_off * fx.Int32(2), offset_is_bytes=True)
-                    scf.YieldOp([])
-
-            # final conv state: chunk-0 / token-group-0 threads (they also read the
-            # initial state above, so the in-place update needs no barrier)
+            # final conv state (raw inputs of the last 3 tokens): chunk-0 / token-group-0
+            # threads, right after the halo read above (same lanes, program order), so the
+            # in-place update needs no barrier; doing it here also keeps tgi out of the
+            # register-tight token loop
             st_if = scf.IfOp(
                 _to_raw((chunk == fx.Int32(0)) & (tgi == fx.Int32(0))), results_=[], has_else=False
             )
             with ir.InsertionPoint(st_if.then_block):
+                sv = []
+                for i in range_constexpr(3):
+                    sv += _elems(cs.vec_load((ch * fx.Int32(3) + fx.Int32(i * 8),), 8).extf(vec8_f32), 8)
                 tail = []
                 for k3 in range_constexpr(3):
                     ri = seqlen - fx.Int32(3 - k3)
@@ -260,6 +364,49 @@ def create_gdn_prefill_front_kernel(num_k_heads: int, num_v_heads: int, l2_eps: 
                         vec8_bf16, [_to_raw(o) for o in news[i * 8:(i + 1) * 8]]
                     ).result
                     buffer_ops.buffer_store(nv, cs.rsrc, ch * fx.Int32(3) + fx.Int32(i * 8))
+                scf.YieldOp([])
+
+            # weight pairs W[p][j] = (w[2p][j], w[2p+1][j]) and the exact W * 65537
+            W, Wv = [], []
+            for p in range_constexpr(4):
+                wp, wvp = [], []
+                for j in range_constexpr(4):
+                    w = _pair(_bf16_half(wl[p][j // 2], j % 2), _bf16_half(wl[p][2 + j // 2], j % 2))
+                    wp.append(w)
+                    wvp.append(w * _VELTKAMP)
+                W.append(wp)
+                Wv.append(wvp)
+            # inf / NaN in any w * 65537 (fma tree: 10 packed ops for 16 pairs; a finite
+            # product overflow only sends the wave down the reference path)
+            pv = [Wv[p][j] for p in range(4) for j in range(4)]
+            pv = [fx.Vector(fx.fma(pv[3 * i], pv[3 * i + 1], pv[3 * i + 2])) for i in range(5)] + [pv[15]]
+            probe = _tree_sum(pv[:4]) + (pv[4] + pv[5])
+            w_bad = ~fx.math.isfinite(probe[0] + probe[1])
+            wave_ok = fx.Int64(rocdl.ballot(T.i64, _to_raw(w_bad))) == fx.Int64(0)
+
+            # one output view (q, k or v rows of this sequence) for both paths
+            qk_b = fx.Int64(start) * fx.Int64(QK_ROW)
+            qk_addr = mlir_arith.SelectOp(
+                _to_raw(is_q),
+                GTensor.get_llvm_ptr(None, q_mem, qk_b),
+                GTensor.get_llvm_ptr(None, k_mem, qk_b),
+            ).result
+            o_addr = mlir_arith.SelectOp(
+                _to_raw(is_qk),
+                qk_addr,
+                GTensor.get_llvm_ptr(None, v_mem, fx.Int64(start) * fx.Int64(V_ROW)),
+            ).result
+            o_rowb = is_qk.select(fx.Int32(QK_ROW), fx.Int32(V_ROW))
+            o_seq = _rsrc_at(o_addr, fx.Int64(seqlen) * fx.Int64(o_rowb))
+            ooff = tok0 * o_rowb + is_qk.select(qk_head_off, v_head_off)
+
+            fast_if = scf.IfOp(_to_raw(wave_ok), results_=[], has_else=True)
+            with ir.InsertionPoint(fast_if.then_block):
+                _emit_tokens(_conv_fast, rows, W, Wv, is_qk, l2_eps, o_seq, ooff, o_rowb)
+                scf.YieldOp([])
+            with ir.InsertionPoint(fast_if.else_block):
+                # some lane of this wave has |w| > 2^111 (w * 65537 overflows) or NaN
+                _emit_tokens(_conv_ref, rows, W, Wv, is_qk, l2_eps, o_seq, ooff, o_rowb)
                 scf.YieldOp([])
             scf.YieldOp([])
 
@@ -286,7 +433,9 @@ def create_gdn_prefill_front_kernel(num_k_heads: int, num_v_heads: int, l2_eps: 
         ).launch(grid=(max_chunks, NG, num_seqs), block=(_NT, 1, 1), stream=stream)
 
     launch.compile_hints = {
-        "llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernarg-preload-count": 16}
+        # 168 VGPRs: 3 waves per SIMD (the unconstrained allocation lands just above)
+        "waves_per_eu": 3,
+        "llvm_options": {"amdgpu-kernarg-preload": True, "amdgpu-kernarg-preload-count": 16},
     }
     return launch
 
