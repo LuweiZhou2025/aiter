@@ -8,6 +8,8 @@ Chunk-based output computation (Forward only).
 This module provides functions for computing the final output in chunk mode.
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -1199,10 +1201,10 @@ if _GLUON_OK:
         )
 
 
-def _use_gfx942_gluon_o(q, k, v, o, h, g, cu_seqlens, chunk_size, use_exp2):
+def _use_gfx942_o(q, k, v, o, h, g, cu_seqlens, chunk_size, use_exp2):
+    """Shapes served by the gfx942 FlyDSL / Gluon output kernels."""
     return (
-        _GLUON_OK
-        and _IS_GFX942
+        _IS_GFX942
         and cu_seqlens is not None
         and g is not None
         and use_exp2
@@ -1210,10 +1212,23 @@ def _use_gfx942_gluon_o(q, k, v, o, h, g, cu_seqlens, chunk_size, use_exp2):
         and q.shape[0] == 1
         and q.shape[-1] == 128
         and v.shape[-1] == 128
+        and v.shape[1] % q.shape[2] == 0
         and all(t.dtype == torch.bfloat16 for t in (q, k, v, o, h))
         and g.dtype == torch.float32
         and all(t.is_contiguous() for t in (q, k, v, o, h, g))
     )
+
+
+@functools.cache
+def _flydsl_chunk_o():
+    """The FlyDSL gfx942 output launcher, or None without FlyDSL."""
+    try:
+        from aiter.ops.flydsl.linear_attention_prefill_kernels import (
+            gdn_chunk_o_fwd_flydsl,
+        )
+    except ImportError:
+        return None
+    return gdn_chunk_o_fwd_flydsl
 
 
 def chunk_fwd_o_opt_vk(
@@ -1297,28 +1312,46 @@ def chunk_fwd_o_opt_vk(
 
     # o = v.new_empty(B, T, H, V)
 
-    if _use_gfx942_gluon_o(q, k, v, o, h, g, cu_seqlens, chunk_size, use_exp2):
-        chunk_fwd_kernel_o_opt_vk_gfx942[(NT * H,)](
-            q,
-            k,
-            v,
-            h,
-            g,
-            o,
-            kernel_cu_seqlens,
-            sequence_ids,
-            chunk_ids,
-            scale,
-            T_flat,
-            NT,
-            H=H,
-            Hg=Hg,
-            INDEX_STRIDE=index_stride,
-            NUM_XCDS=get_num_xcds(),
-            num_warps=4,
-            waves_per_eu=4,
-        )
-        return o
+    if _use_gfx942_o(q, k, v, o, h, g, cu_seqlens, chunk_size, use_exp2):
+        flydsl_o = _flydsl_chunk_o()
+        if flydsl_o is not None:
+            # Same bits as chunk_fwd_kernel_o_opt_vk_gfx942, 1.03-1.3x faster.
+            return flydsl_o(
+                q,
+                k,
+                v,
+                o,
+                h,
+                g,
+                scale,
+                kernel_cu_seqlens,
+                sequence_ids,
+                chunk_ids,
+                index_stride,
+                NT,
+            )
+        if _GLUON_OK:
+            chunk_fwd_kernel_o_opt_vk_gfx942[(NT * H,)](
+                q,
+                k,
+                v,
+                h,
+                g,
+                o,
+                kernel_cu_seqlens,
+                sequence_ids,
+                chunk_ids,
+                scale,
+                T_flat,
+                NT,
+                H=H,
+                Hg=Hg,
+                INDEX_STRIDE=index_stride,
+                NUM_XCDS=get_num_xcds(),
+                num_warps=4,
+                waves_per_eu=4,
+            )
+            return o
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)
