@@ -22,6 +22,8 @@ Qwen3.8-Flash-Next（PTPC-FP8），8× MI308X（gfx942，80 CU），sglang + ait
 
 TP2/TP4/TP8 下单条 12000 token 和 16×1024 批次，每层提升都在 1.99–2.18×（见 3.1 节）。
 
+第三轮（aiter 6a1f6714）：chunk_o 改用 FlyDSL kernel，输出仍逐位一致。TP2 1×12000 下 chunk_o 218.6 → 170.2 µs，chain_B 1618.0 → 1577.5 µs（每层 −40 µs）；见 2.6 节。下面的表和第 3 节仍是前两轮的数据。
+
 ### 各项优化的贡献（TP2，1×12000，µs/层）
 
 | # | 优化项 | 优化前 | 优化后 | 节省 | 占总节省 |
@@ -353,6 +355,24 @@ track 下的 conv state 与 front B 路径逐位一致。
 
 访存下限：同访存模式、不做计算的 kernel（`round2/chunko_norm/tools/bw_floor.py`）在 TP2 1×12000 下要 139.8 µs（2464 GB/s），r2 的 219.2 µs 离它还有 1.57×（TP4 1.29×，TP8 1.33×）。MFMA 下限是 62 µs（18.9 GFLOP / 303 TFLOPS），所以 chunk_o 是访存受限，见第 5 节。
 
+第三轮：用 FlyDSL 重写同一条路径（`aiter/ops/flydsl/kernels/gdn_chunk_o.py`，Gluon 和 Triton 保留为回退）：
+- 每个 (chunk, v head) 一个 4-wave WG，LDS 21 KB，VGPR 158，每个 CU 驻留 3 个 WG。
+- q/k/h 用 16 字节整行加载，经过 swizzle 的 LDS 转成 MFMA 片段；bank conflict 从 37% 降到 4%。
+- v_new 和 o 都经过每个 wave 私有的 LDS 区转置，按 dwordx4 读写。
+- 直接按片段格式从全局内存加载（每个 lane 8 字节）会让 TA 饱和（363 µs），必须先整行加载再在 LDS 里转换。
+- MFMA 链、gate 和 RNE 的顺序与参考实现完全一致。
+
+| 配置（bench chunk_o 阶段，µs） | r2 Gluon | r3 FlyDSL | 倍数 |
+|---|---|---|---|
+| TP2 1×12000 | 218.6 | 170.2 | 1.28× |
+| TP2 4×4096 / 16×1024 | 295.4 / 294.9 | 243.7 / 241.7 | 1.21× / 1.22× |
+| TP4 1×12000 / 16×1024 | 89.6 / 118.1 | 85.4 / 112.4 | 1.05× |
+| TP8 1×12000 / 16×1024 | 49.7 / 64.0 | 48.6 / 62.4 | 1.02–1.03× |
+
+- r3 在 TP2 1×12000 下是访存下限的 1.19×（独立测量 166 µs 对 139.8 µs）。
+- 数据：`round3/chunko_flydsl/`。
+- 验证：co_ref 27 个用例、1M token 的 GQA/MHA 寻址检查、36 个 chain 配置全部逐位一致。
+
 ### 2.7 gated RMSNorm `layernorm_gated`（sglang Triton）
 
 **(1) 问题 kernel 与功能**
@@ -457,9 +477,19 @@ rank0 torch profiler trace 中一次 12k prefill 的 GDN kernel 时间（tp2_ab3
 |---|---|---|---|
 | K5（424.6 µs，占最终 GDN 的 39%） | 2.26 µs/步 × 188 步 | 串行依赖；只有 48 个 WG（CU busy 63%）；BV 改为 32/16 会超过 80 个 WG，需要两轮（430/567/695 µs） | 改变并行划分；MFMA/VALU 重叠最多还能省 3–8% |
 | front A / prepare / gated norm | VALU 发射受限 | gfx942 没有 `v_cvt_pk_bf16_f32`，整数 RNE 约 2.5 条/值已是下限；prepare 的 fp32 MFMA 与 VALU 不能重叠 | 不改数值时空间很小 |
-| chunk_o | 219.2 µs，是同访存模式下限（139.8 µs）的 1.57× | 访存受限：算术强度约 55 FLOP/B，低于 ridge（约 90–120 FLOP/B）；MFMA 下限 62 µs | 单独重写最多约 1.5×；要变成计算受限，需与 K5 融合，省掉 h 快照和 v_new 的写回与读取 |
+| chunk_o | r3 170 µs，是同访存模式下限（139.8 µs）的 1.19× | 访存受限：算术强度约 55 FLOP/B，低于 ridge（约 90–120 FLOP/B）；MFMA 下限 62 µs | 与 K5 融合，见下文 |
 | gating | 7 µs | 已到启动下限 | 融合进 prepare，省一次启动和 g/β 的读写 |
 | front B kernel | 未优化 | 只在 front A 不适用时使用（如带 `mis_metadata` 的 batch，或不走 aiter chunked prefill 时） | — |
+
+chunk_o 与 K5 融合的可行性（第三轮评估，`round3/chunko_flydsl/logs/overlap_k5_co.log`）：
+- 在 K5 里直接算 o 放不下：K5 的 LDS/VGPR 在 BV=64（TP2）是 56 KB/204，BV=32（TP4）是 44 KB/130，BV=16（TP8）是 38 KB/94。算 o 还要再加 23–29 KB LDS（q 面板、P、未加门的 v_new）和一组 wave（每个 SIMD 3 个 wave，VGPR 不能超过 168）。只有 TP8 放得下，而 TP8 的 chunk_o 只有 48 µs。
+- 每一步的 MFMA 数：K5 是 4·BV，算 o 是 80 + 3·BV。其中 S = Q·Kᵀ 要在每个 V block 里各算一遍。
+- 上限实验：把 K5 和一个独立的 chunk_o 放在两个 stream 上同时跑：
+  - 1–4 条长序列时最多能藏住 49–65% 的 chunk_o：TP2 1×12000 −103 µs，TP4 −41 到 −72 µs。
+  - TP8 只有 −7 到 −10 µs。
+  - 多条短序列时 K5 已经占满 GPU，没有收益。
+  - 换成服务端，12k prefill 最多省约 3.7 ms（TTFT 约 0.7%）。
+  - 要拿到这部分收益，需要跨 XCD 的 producer/consumer 同步，或者分段流水；代价高，暂不做。
 
 需要改变数值才能拿到的收益（因"精度数据类型暂时不变"未采用）：
 - front 用 fp32 conv（nx2 版本）：1.35–1.5×，见 `round2/front/patch/gdn_prefill_front_round2_NOT_BITEXACT_nx2.patch`。
@@ -491,6 +521,7 @@ python3 trace_breakdown.py <orig TP-0 trace> <final TP-0 trace>
 |---|---|---|
 | aiter | c8ea0d34 | 第一轮：K5、prepare、chunk_o、front |
 | aiter | 615a5781 | 第二轮：K5、prepare、chunk_o（Gluon）、front |
+| aiter | 6a1f6714 | 第三轮：chunk_o（FlyDSL） |
 | sglang | a956b24818 | mamba state tracking 下启用 front A |
 | sglang | 4368b99643 | gated norm 快路径 + gating grid |
 
