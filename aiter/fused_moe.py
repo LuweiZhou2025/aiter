@@ -3671,6 +3671,14 @@ def get_2stage_cfgs(
             tune_file, _INDEX_COLS, config_file is not None, tag
         )
 
+    def get_tagged_cfg_2stages(tune_file, tag):
+        """get_cfg_2stages(tune_file, tag), read once per file and tag."""
+        tables = cfg_2stages_by_limit_tag.get((tune_file, tag))
+        if tables is None:
+            tables = get_cfg_2stages(tune_file, tag=tag)
+            cfg_2stages_by_limit_tag[(tune_file, tag)] = tables
+        return tables
+
     global cfg_2stages, cfg_2stages_stage2_fp8
     tune_file = config_file or AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
     config_path = os.path.dirname(tune_file)
@@ -3785,10 +3793,7 @@ def get_2stage_cfgs(
     if limit_tag:
         limit_tune_file = AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE
         # Rows tuned by gemm_moe_tune.py --swiglu_limit, tagged with the limit.
-        limit_cfgs = cfg_2stages_by_limit_tag.get((limit_tune_file, limit_tag))
-        if limit_cfgs is None:
-            limit_cfgs = get_cfg_2stages(limit_tune_file, tag=limit_tag)
-            cfg_2stages_by_limit_tag[(limit_tune_file, limit_tag)] = limit_cfgs
+        limit_cfgs = get_tagged_cfg_2stages(limit_tune_file, limit_tag)
         limit_cfg, limit_tier = _lookup_cfg(limit_cfgs)
         if limit_cfg is not None:
             if not _limit_row_clamps_silu(limit_cfg, gfx, q_type, q_dtype_w):
@@ -3811,11 +3816,7 @@ def get_2stage_cfgs(
         from_limit_table = cfg_tables is not active_cfg_2stages
         table_file = limit_tune_file if from_limit_table else tune_file
         tag = flydsl_fallback_tag(limit_tag if from_limit_table else "")
-        replaced_tables = cfg_2stages_by_limit_tag.get((table_file, tag))
-        if replaced_tables is None:
-            replaced_tables = get_cfg_2stages(table_file, tag=tag)
-            cfg_2stages_by_limit_tag[(table_file, tag)] = replaced_tables
-        row, tier = _lookup_cfg(replaced_tables)
+        row, tier = _lookup_cfg(get_tagged_cfg_2stages(table_file, tag))
         if (
             row is None
             or tier != cfg_tier
