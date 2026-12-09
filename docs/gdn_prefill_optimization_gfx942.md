@@ -22,7 +22,7 @@ Qwen3.8-Flash-Next（PTPC-FP8），8× MI308X（gfx942，80 CU），sglang + ait
 
 TP2/TP4/TP8 下单条 12000 token 和 16×1024 批次，每层提升都在 1.99–2.18×（见 3.1 节）。
 
-第三轮（aiter 6a1f6714）：chunk_o 改用 FlyDSL kernel，输出仍逐位一致。TP2 1×12000 下 chunk_o 218.6 → 170.2 µs，chain_B 1618.0 → 1577.5 µs（每层 −40 µs）；见 2.6 节。下面的表和第 3 节仍是前两轮的数据。
+第三轮（aiter 8e62ae6a0）：chunk_o 改用 FlyDSL kernel，输出仍逐位一致。TP2 1×12000 下 chunk_o 218.6 → 170.2 µs，chain_B 1618.0 → 1577.5 µs（每层 −40 µs）；见 2.6 节。下面的表和第 3 节仍是前两轮的数据。
 
 ### 各项优化的贡献（TP2，1×12000，µs/层）
 
@@ -86,7 +86,7 @@ in_proj ─► front ─► gating ─► prepare ─► K5 ─► chunk_o ─�
 
 ## 2. 各项优化
 
-### 2.1 sglang：prefill 走 front A（sglang a956b24818）
+### 2.1 sglang：prefill 走 front A（sglang e397e8bf20）
 
 **(1) 问题 kernel 与功能**
 
@@ -515,15 +515,17 @@ cd ../e2e && python3 summarize.py tp2_ab4                # 服务端 A/B
 python3 trace_breakdown.py <orig TP-0 trace> <final TP-0 trace>
 ```
 
-### 7.2 commit（本地，未 push）
+### 7.2 分支与 commit
+
+aiter 和 sglang 的改动都在分支 `luwei/qwen38-gdn-prefill-opt` 上。aiter 基于 `qwen38-flash-next-dev`（6f3c963d），sglang 基于 `qwen4_v0.5.21`（7771df60fc）。
 
 | 仓库 | commit | 内容 |
 |---|---|---|
-| aiter | c8ea0d34 | 第一轮：K5、prepare、chunk_o、front |
-| aiter | 615a5781 | 第二轮：K5、prepare、chunk_o（Gluon）、front |
-| aiter | 6a1f6714 | 第三轮：chunk_o（FlyDSL） |
-| sglang | a956b24818 | mamba state tracking 下启用 front A |
-| sglang | 4368b99643 | gated norm 快路径 + gating grid |
+| aiter | 8d4a1fc1f | 第一轮：K5、prepare、chunk_o、front |
+| aiter | 12ae58abf | 第二轮：K5、prepare、chunk_o（Gluon）、front |
+| aiter | 8e62ae6a0 | 第三轮：chunk_o（FlyDSL） |
+| sglang | e397e8bf20 | mamba state tracking 下启用 front A |
+| sglang | ab06842b66 | gated norm 快路径 + gating grid |
 
 ### 7.3 patch 与详细报告
 
