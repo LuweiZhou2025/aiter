@@ -1449,14 +1449,21 @@ def cross_config_cases(rows):
 # (token, model_dim, inter_dim, experts, topk, quant, activation, routing, config)
 # and optionally swiglu_limit and doweight_stage1.
 EDGE_CASES = [
-    # 128x128 weight block scales on the batch-1 kernels: two activation groups
-    # per Down row, and Gate/Up scale rows that differ between gate and up.
-    (1, 512, 256, 8, 4, "per_1x128", "silu", "random", "16_16_16_False:default:0"),
-    # Their GELU epilogue, at one token and with direct decoding.
-    (1, 512, 256, 8, 4, "per_1x128", "gelu", "random", "16_16_16_False:default:0"),
+    # 128x128 weight block scales on the batch-1 kernels, which direct decoding
+    # runs on every token row: two activation groups per Down row, Gate/Up
+    # scale rows that differ between gate and up, the GELU epilogue, and the
+    # last token count of direct decoding.
     (5, 512, 256, 8, 4, "per_1x128", "gelu", "random", "16_16_16_False_True"),
-    # Direct decoding at its last token count.
     (8, 512, 256, 8, 4, "per_1x128", "silu", "random", "16_16_16_False_True"),
+    # ... with the routing weight applied by Gate/Up: Down adds the routes
+    # unweighted.
+    *(
+        (token, 512, 256, 8, 4, "per_1x128", act, "random", config, None, True)
+        for token, act, config in (
+            (5, "gelu", "16_16_16_False_True:default:0"),
+            (8, "silu", "16_16_16_False_True:default:0"),
+        )
+    ),
     # An expert id at or past the expert count runs no route on the
     # block-scaled batch-1 kernels (they read topk_ids without a sort that
     # would drop it), with and without the routing weight in Gate/Up; the
@@ -1466,7 +1473,6 @@ EDGE_CASES = [
         for token, act, config, doweight in (
             (1, "silu", "16_16_16_False:default:0", False),
             (1, "gelu", "16_16_16_False:default:0", True),
-            (2, "gelu", "16_16_16_False_True:default:0", False),
             (7, "silu", "16_16_16_False_True:default:0", True),
             (8, "gelu", "16_16_16_False_True:default:0", False),
         )
@@ -1478,12 +1484,10 @@ EDGE_CASES = [
     (4, 7168, 256, 256, 8, "per_1x128", "silu", "hot", "16_256_256_True"),
     (16, 7168, 256, 256, 8, "per_1x128", "gelu", "random", "16_256_256_True"),
     # int64 expert ids and BF16 routing weights (the sort of the CK pair takes
-    # int32 and FP32 only) on the batch-1 and direct kernels and on the 16-row
-    # pipeline.
+    # int32 and FP32 only) on the batch-1 kernels and on the 16-row pipeline.
     *(
         (token, 7168, 256, 256, 8, "per_1x128", "silu", routing, config)
         for token, config in (
-            (1, "16_16_16_False:default:0"),
             (8, "16_16_16_False_True"),
             (2, "16_256_256_True"),
             (24, "16_256_256_True"),
@@ -1497,7 +1501,6 @@ EDGE_CASES = [
     *(
         (token, 2048, 768, 128, 8, "per_1x128", "silu", routing, config, limit, dw)
         for token, routing, config, limit, dw in (
-            (1, "random", "16_16_16_False:default:0", 5.0, False),
             (1, "oor_ids", "16_16_16_False:default:0", 7.0, True),
             (2, "pad_rows", "16_16_16_False_True:default:0", 7.0, False),
             (7, "local_tokens", "16_16_16_False_True:default:0", 5.0, False),
@@ -2070,7 +2073,7 @@ EDGE_CASES = [
         )
     ),
     # GELU, and the routing weight applied by Gate/Up (doweight_stage1), on the
-    # batch-1, direct, decode and every prefill Down path.
+    # batch-1 (here direct decoding), decode and every prefill Down path.
     *(
         (
             token,
@@ -2087,13 +2090,11 @@ EDGE_CASES = [
         )
         for activation, doweight in (("gelu", False), ("silu", True), ("gelu", True))
         for token, inter, quant, routing, config in (
-            (1, 320, "no", "random", "16_16_16_False"),
             (2, 320, "no", "random", "16_16_16_False_True"),
             (16, 320, "no", "random", "16_16_16_False"),
             (200, 320, "no", "random", "16_128_64_False"),
             (2048, 320, "no", "padding", "64_128_128_True:default:0"),
             (2048, 320, "no", "random", "32_128_128_True:default:0"),
-            (1, 320, "per_tensor", "random", "16_16_16_False"),
             (2, 320, "per_tensor", "random", "16_16_16_False_True"),
             (16, 320, "per_tensor", "random", "16_16_16_False"),
             (200, 320, "per_tensor", "random", "16_128_64_False"),
@@ -2262,25 +2263,6 @@ def main():
                 config,
                 limit,
             )
-    # doweight_stage1 on the block-scaled batch-1 kernels: Gate/Up applies the
-    # routing weight before the activation and Down adds the routes unweighted.
-    for token, activation, config in (
-        (1, "silu", "16_16_16_False:default:0"),
-        (5, "gelu", "16_16_16_False_True:default:0"),
-        (8, "silu", "16_16_16_False_True:default:0"),
-    ):
-        check_moe(
-            token,
-            512,
-            256,
-            8,
-            4,
-            "per_1x128",
-            activation,
-            "random",
-            config,
-            doweight_stage1=True,
-        )
     timed = [row for row in rows if not args.batch or row[0] in args.batch]
     summarize("Whole MoE", [test_moe(*row) for row in timed])
 
