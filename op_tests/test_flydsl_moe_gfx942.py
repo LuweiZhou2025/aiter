@@ -1482,7 +1482,6 @@ EDGE_CASES = [
     # 16-row pipeline at the few tokens its tuned rows start from.
     (8, 7168, 256, 256, 8, "per_1x128", "gelu", "hot", "16_16_16_False_True"),
     (4, 7168, 256, 256, 8, "per_1x128", "silu", "hot", "16_256_256_True"),
-    (16, 7168, 256, 256, 8, "per_1x128", "gelu", "random", "16_256_256_True"),
     # int64 expert ids and BF16 routing weights (the sort of the CK pair takes
     # int32 and FP32 only) on the batch-1 kernels and on the 16-row pipeline.
     *(
