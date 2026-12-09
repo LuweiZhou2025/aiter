@@ -24,6 +24,7 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
     launch_compiled,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
+from aiter.ops.quant import _per_group_quant_native
 
 
 def _decimal(text: str) -> bool:
@@ -626,31 +627,10 @@ def _quant_per_tensor(
     return xq, amax[:1]
 
 
-def _quant_block_scale(
-    x, scale=None, quant_dtype=None, num_rows=None, num_rows_factor=1
-):
-    """``get_hip_quant(QuantType.per_1x128)(x, quant_dtype=...)``: the same
-    quant kernel, one fp32 scale per 128 elements of a row, launched without
-    the routed ``per_group_quant`` entry around it. With ``num_rows`` (a
-    device Int32 count) only the first ``num_rows * num_rows_factor`` rows of
-    ``x`` are read and written; the others keep what the allocation held."""
-    assert scale is None
-    xq = torch.empty(x.shape, dtype=quant_dtype, device=x.device)
-    scale = torch.empty(
-        (*x.shape[:-1], x.shape[-1] // 128), dtype=torch.float32, device=x.device
-    )
-    if num_rows is None:
-        aiter.dynamic_per_token_scaled_quant(xq, x.view(-1, 128), scale)
-    else:
-        # The kernel counts rows of ``xq``, not of the 128-wide view.
-        aiter.dynamic_per_token_scaled_quant(
-            xq,
-            x.view(-1, 128),
-            scale,
-            num_rows=num_rows,
-            num_rows_factor=num_rows_factor,
-        )
-    return xq, scale
+# get_hip_quant(QuantType.per_1x128): the same kernels, one fp32 scale per 128
+# elements of a row, without the op's dispatch and provider routing, which
+# this host-bound path does not pay for.
+_quant_block_scale = partial(_per_group_quant_native, group_size=128)
 
 
 def _gateup_output(hidden_states: torch.Tensor, problem: _Problem):

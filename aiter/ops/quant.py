@@ -509,6 +509,65 @@ def _per_group_quant_fake(
     )
 
 
+def _per_group_quant_native(
+    x: Tensor,
+    scale: Tensor | None = None,
+    quant_dtype: torch.dtype = dtypes.i8,
+    group_size: int = 128,
+    transpose_scale: bool = False,
+    num_rows: "torch.Tensor | None" = None,
+    num_rows_factor: int = 1,
+    scale_type: torch.dtype = dtypes.fp32,
+) -> "tuple[Tensor, Tensor]":
+    """The body of ``per_group_quant`` for every scale layout but
+    ``scale_layout_m32k4``, without its provider routing and torch.compile
+    guard: the kernels the op runs when no provider serves the call. For a
+    caller whose own dispatch already chose these kernels on a host-bound path
+    (the gfx942 FlyDSL MoE backend)."""
+    shape = x.shape
+    device = x.device
+    if scale is None:
+        scale = torch.empty(
+            (*shape[:-1], shape[-1] // group_size), dtype=scale_type, device=device
+        )
+    else:
+        raise ValueError("unsupported: static per token quant")
+    assert group_size in [
+        32,
+        64,
+        128,
+    ], f"unsupported group size {group_size=}, only support [32, 64, 128]"
+    y = torch.empty(shape, dtype=quant_dtype, device=device)
+    if scale_type == dtypes.fp8_e8m0:
+        dynamic_per_group_scaled_quant(
+            y,
+            x,
+            scale,
+            group_size,
+            shuffle_scale=transpose_scale,
+            num_rows=num_rows,
+            num_rows_factor=num_rows_factor,
+        )
+    else:
+        # Positional: keyword arguments send the op wrapper through
+        # inspect.Signature.bind, ~0.8 us of host time a call. The kernels read
+        # num_rows_factor only with num_rows, so with neither num_rows nor
+        # transpose_scale every trailing argument is at its default.
+        if num_rows is None and not transpose_scale:
+            dynamic_per_token_scaled_quant(y, x.view(-1, group_size), scale)
+        else:
+            dynamic_per_token_scaled_quant(
+                y,
+                x.view(-1, group_size),
+                scale,
+                None,
+                transpose_scale,
+                num_rows,
+                num_rows_factor,
+            )
+    return y, scale
+
+
 @_route(op="per_group_quant", version=1, fake=_per_group_quant_fake)
 def _per_group_quant_routed(
     x: Tensor,
@@ -561,38 +620,16 @@ def _per_group_quant_routed(
             y, x, scale, group_size, num_rows=num_rows, scale_layout_m32k4=True
         )
         return y, scale
-    if scale is None:
-        scale = torch.empty(
-            (*shape[:-1], shape[-1] // group_size), dtype=scale_type, device=device
-        )
-    else:
-        raise ValueError("unsupported: static per token quant")
-    assert group_size in [
-        32,
-        64,
-        128,
-    ], f"unsupported group size {group_size=}, only support [32, 64, 128]"
-    y = torch.empty(shape, dtype=quant_dtype, device=device)
-    if scale_type == dtypes.fp8_e8m0:
-        dynamic_per_group_scaled_quant(
-            y,
-            x,
-            scale,
-            group_size,
-            shuffle_scale=transpose_scale,
-            num_rows=num_rows,
-            num_rows_factor=num_rows_factor,
-        )
-    else:
-        dynamic_per_token_scaled_quant(
-            y,
-            x.view(-1, group_size),
-            scale,
-            shuffle_scale=transpose_scale,
-            num_rows=num_rows,
-            num_rows_factor=num_rows_factor,
-        )
-    return y, scale
+    return _per_group_quant_native(
+        x,
+        scale,
+        quant_dtype,
+        group_size,
+        transpose_scale,
+        num_rows,
+        num_rows_factor,
+        scale_type,
+    )
 
 
 @torch_compile_guard()
