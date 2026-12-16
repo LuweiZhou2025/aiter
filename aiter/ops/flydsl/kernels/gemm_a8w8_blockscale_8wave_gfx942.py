@@ -31,8 +31,8 @@ soffset. Each raw rocdl/llvm call names the stable API it stands in for and
 why that API is not used.
 
 The epilogue rounds the FP32 results to BF16 or FP16 to nearest even, as the
-gfx950 8-wave kernel does, and stages the C tile through LDS so that each
-store writes whole rows.
+gfx950 8-wave kernel does (BF16 in integer ops), and stages the C tile through
+LDS so that each store writes whole rows.
 """
 
 import flydsl.compiler as flyc
@@ -623,10 +623,28 @@ def compile_gemm_fp8_blockscale_gfx942(
                                     (packet * 2 + quadrant_n) * 4 + m0 * N_REP + n0,
                                 ].load()
                             )
-                            # Round to nearest even, as the gfx950 8-wave kernel's
-                            # epilogue does; gfx942 has no v_cvt_pk_bf16_f32, so
-                            # LLVM expands the BF16 conversion.
-                            packed = acc.to(out_dtype).bitcast(fx.Int32)
+                            if const_expr(out_dtype == fx.BFloat16):
+                                # Round to nearest even in integer ops, like the
+                                # gfx942 MoE blockscale epilogue (pack_bf16x2_rne):
+                                # gfx942 has no v_cvt_pk_bf16_f32 and LLVM's
+                                # expansion adds an isnan select per value. The
+                                # bits match it for every non-NaN input; a NaN can
+                                # come out as +-Inf or +-0.
+                                bits = acc.bitcast(fx.Int32)
+                                rnd = [
+                                    bits[e] + (0x7FFF + (bits[e] >> 16 & 1))
+                                    for e in range_constexpr(4)
+                                ]
+                                packed = Vec.from_elements(
+                                    [
+                                        rnd[p * 2] >> 16 & 0xFFFF
+                                        | rnd[p * 2 + 1] & -65536
+                                        for p in range_constexpr(2)
+                                    ],
+                                    fx.Int32,
+                                )
+                            else:
+                                packed = acc.to(out_dtype).bitcast(fx.Int32)
                             # C[row, 4 columns] as one ds_write_b64.
                             fx.make_view(
                                 lds.a.ptr + (row * row_dwords + chunk * 2),
