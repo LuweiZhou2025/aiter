@@ -31,7 +31,8 @@ soffset. Each raw rocdl/llvm call names the stable API it stands in for and
 why that API is not used.
 
 The epilogue rounds the FP32 results to BF16 or FP16 to nearest even, as the
-gfx950 8-wave kernel does.
+gfx950 8-wave kernel does, and stages the C tile through LDS so that each
+store writes whole rows.
 """
 
 import flydsl.compiler as flyc
@@ -590,39 +591,73 @@ def compile_gemm_fp8_blockscale_gfx942(
         # ---- epilogue store ----
         out_dtype = argC.dtype
         assert out_dtype in (fx.BFloat16, fx.Float16)
-        # In physical C, lane_id % 16 selects a row of the MFMA tile and
-        # lane_id // 16 four consecutive columns in that row.
-        output_col = col_base + wave_n * 16 + lane_id // 16 * 4
-        for packet in range_constexpr(NUM_PACKETS):
-            for quadrant_n in range_constexpr(2):
-                for m0 in range_constexpr(PHASE_M_REP):
-                    for n0 in range_constexpr(N_REP):
-                        col = output_col + (quadrant_n * (TILE_N // 2) + n0 * 64)
-                        row = local_row + (packet * PACKET_ROWS + m0 * 32)
-                        # N % 16 == 0: each four-element store is fully in or out.
-                        byte_offset = (col < N).select(
-                            row * (N * 2) + col * 2, fx.Int32(0x7FFFFFFF)
-                        )
-                        acc = Vec(
-                            frag_C[
-                                None,
-                                (packet * 2 + quadrant_n) * 4 + m0 * N_REP + n0,
-                            ].load()
-                        )
-                        # Round to nearest even, as the gfx950 8-wave kernel's
-                        # epilogue does; gfx942 has no v_cvt_pk_bf16_f32, so
-                        # LLVM expands the BF16 conversion.
-                        packed = acc.to(out_dtype).bitcast(fx.Int32)
-                        # Raw store, not fx.copy(BufferCopy64b): columns past N
-                        # need the explicit out-of-range voffset 0x7FFFFFFF.
-                        # vector<2xi32> -> buffer_store_dwordx2: C[row, col:col+4].
-                        rocdl.raw_ptr_buffer_store(
-                            packed.ir_value(),
-                            c_store_rsrc,
-                            byte_offset.ir_value(),
-                            fx.Int32(0).ir_value(),
-                            aux=ir.IntegerAttr.get(T.i32, 0),
-                        )
+        # The 64 KiB LDS is free after the K loop (the lower group's final
+        # barrier above follows the upper group's last LDS read). The C tile
+        # goes through it in two 128-row halves, so each buffer_store_dwordx4
+        # writes two whole 512-byte rows; storing from the MFMA layout wrote
+        # 16 rows x 32 bytes per buffer_store_dwordx2, and all CUs storing at
+        # once backed those stores up. A row's 8-byte chunk c sits at
+        # c ^ (row % 16 * 2): the even XOR keeps 16-byte pairs together and
+        # spreads a wave's 16 rows over the banks.
+        stage_chunk = wave_n * 4 + lane_id // 16
+        stage_swizzle = lane_id % 16 * 2
+        read_row = wave_id * 16 + lane_id // 32
+        store_col = col_base + lane_id % 32 * 8
+        # A staged C row: TILE_N 16-bit elements. Rows 64-127 of a half land in
+        # lds.b, which directly follows lds.a.
+        row_dwords = TILE_N // 2
+        for half in range_constexpr(2):
+            for packet in range_constexpr(2 * half, 2 * half + 2):
+                for quadrant_n in range_constexpr(2):
+                    for m0 in range_constexpr(PHASE_M_REP):
+                        for n0 in range_constexpr(N_REP):
+                            row = (
+                                (packet - 2 * half) * PACKET_ROWS + m0 * 32 + local_row
+                            )
+                            chunk = (
+                                quadrant_n * 32 + n0 * 16 + stage_chunk
+                            ) ^ stage_swizzle
+                            acc = Vec(
+                                frag_C[
+                                    None,
+                                    (packet * 2 + quadrant_n) * 4 + m0 * N_REP + n0,
+                                ].load()
+                            )
+                            # Round to nearest even, as the gfx950 8-wave kernel's
+                            # epilogue does; gfx942 has no v_cvt_pk_bf16_f32, so
+                            # LLVM expands the BF16 conversion.
+                            packed = acc.to(out_dtype).bitcast(fx.Int32)
+                            # C[row, 4 columns] as one ds_write_b64.
+                            fx.make_view(
+                                lds.a.ptr + (row * row_dwords + chunk * 2),
+                                fx.make_layout(2, 1),
+                            ).store(packed)
+            rocdl.s_waitcnt(lgkmcnt=0)
+            barrier()
+            for step in range_constexpr(8):
+                row = read_row + step * 2
+                value = lds_view(
+                    lds.a.ptr,
+                    row * row_dwords + ((lane_id % 32 * 2) ^ (row % 16 * 2)) * 2,
+                ).load()
+                # N % 16 == 0: each eight-element store is fully in or out.
+                byte_offset = (store_col < N).select(
+                    (half * 128 + row) * (N * 2) + store_col * 2, fx.Int32(0x7FFFFFFF)
+                )
+                # Raw store, not fx.copy(BufferCopy128b): columns past N need
+                # the explicit out-of-range voffset 0x7FFFFFFF.
+                # vector<4xi32> -> buffer_store_dwordx4: C[row, col:col+8].
+                rocdl.raw_ptr_buffer_store(
+                    Vec(value).ir_value(),
+                    c_store_rsrc,
+                    byte_offset.ir_value(),
+                    fx.Int32(0).ir_value(),
+                    aux=ir.IntegerAttr.get(T.i32, 0),
+                )
+            if const_expr(half == 0):
+                # The second half overwrites the rows just read.
+                rocdl.s_waitcnt(lgkmcnt=0)
+                barrier()
 
     @flyc.jit
     def launch_gemm(
