@@ -531,7 +531,7 @@ class GemmA8W8BlockScaleTuner(GemmCommonTuner):
     ):
         gfx, _, M, N, K = info_keys
         # kernel_fits_shape gates each candidate by arch: IDs 0/1 run on gfx950,
-        # IDs 2/3 on gfx942.
+        # IDs 2-7 on gfx942.
         if gfx not in ("gfx942", "gfx950"):
             return []
         try:

@@ -4,7 +4,8 @@
 """Aiter adapter for the FlyDSL FP8 blockscale kernels.
 
 IDs 0/1: the gfx950 rebased half-M, raw-DMA kernel (BF16 or FP16 output).
-IDs 2/3: the gfx942 2x4-LDS pf1 kernel (BF16 or FP16 output).
+IDs 2-7: the gfx942 2x4-LDS pf1 kernel (BF16 or FP16 output), 2/3 a 256x256,
+4/5 a 128x256 and 6/7 a 256x128 tile.
 """
 
 import functools
@@ -15,8 +16,6 @@ from torch import Tensor
 from .aot_launch import aot_factory
 from .gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
     TILE_K,
-    TILE_M,
-    TILE_N,
     kernel_fits_shape,
     kernelInstance,
     kernels_by_name,
@@ -124,8 +123,8 @@ def _compile_gemm(
     # The output tensor specializes the epilogue. Keep separate launchers since
     # each caches the first typed CompiledFunction it compiles.
     launch = compile_gemm_fp8_blockscale(
-        TILE_M,
-        TILE_N,
+        ker_obj.tile_m,
+        ker_obj.tile_n,
         TILE_K,
         N,
         K,
@@ -150,7 +149,7 @@ def run_gemm_a8w8_blockscale(
     Plain B: XQ[M,K], WQ[N,K], row-major x_scale[M,K/128].
     Preshuffled B: shuffle_weight(WQ, (16,16)) and column-major x_scale.
     Both use w_scale[ceil(N/128),K/128] and BF16/FP16 output; IDs 0/1 run on
-    gfx950, IDs 2/3 on gfx942.
+    gfx950, IDs 2-7 on gfx942.
     """
     ker_obj = kernels_by_name.get(kernel_name)
     if ker_obj is None:

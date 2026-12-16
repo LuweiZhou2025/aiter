@@ -43,10 +43,18 @@ has the exact limits):
 | 1 | `flydsl_blockscale_8w_256x256x128_F8_F8_B16_ps1` | gfx950 | preshuffled | K % 256 == 0, N % 16 == 0 | BF16, FP16 |
 | 2 | `flydsl_blockscale_8w_2x4lds_pf1_256x256x128_F8_F8_B16_ps0` | gfx942 | plain | K % 128 == 0, N % 16 == 0, any M | BF16, FP16 |
 | 3 | `flydsl_blockscale_8w_2x4lds_pf1_256x256x128_F8_F8_B16_ps1` | gfx942 | preshuffled | K % 128 == 0, N % 16 == 0, any M | BF16, FP16 |
+| 4 | `flydsl_blockscale_8w_2x4lds_pf1_128x256x128_F8_F8_B16_ps0` | gfx942 | plain | K % 128 == 0, N % 16 == 0, any M | BF16, FP16 |
+| 5 | `flydsl_blockscale_8w_2x4lds_pf1_128x256x128_F8_F8_B16_ps1` | gfx942 | preshuffled | K % 128 == 0, N % 16 == 0, any M | BF16, FP16 |
+| 6 | `flydsl_blockscale_8w_2x4lds_pf1_256x128x128_F8_F8_B16_ps0` | gfx942 | plain | K % 128 == 0, N % 16 == 0, any M | BF16, FP16 |
+| 7 | `flydsl_blockscale_8w_2x4lds_pf1_256x128x128_F8_F8_B16_ps1` | gfx942 | preshuffled | K % 128 == 0, N % 16 == 0, any M | BF16, FP16 |
 
 IDs 2/3 are the gfx942 2x4-LDS pf1 kernel: a 256x256 tile on eight waves
 with A and B staged through 64 KiB of LDS. Like IDs 0/1, it rounds BF16 and
 FP16 output to nearest even, and its `B16` names serve FP16 calls too.
+IDs 4-7 are the same kernel with a 128x256 or 256x128 tile. They launch more
+workgroups, which pays off where 256x256 tiles leave CUs idle (small M or N,
+or a last partial round of tiles); on large shapes 256x256 is faster. BF16
+outputs of all gfx942 tiles are bit-for-bit equal, FP16 ones within 1 ulp.
 
 - Plain B: row-major `x_scale[M, K/128]`; the adapter transposes it to
   `[K/128, M]` inside the timed call.

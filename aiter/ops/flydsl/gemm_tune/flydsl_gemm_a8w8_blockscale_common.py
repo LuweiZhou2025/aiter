@@ -19,8 +19,14 @@ IDs 0/1 do; like theirs, its B16 names serve both. It needs N % 16 == 0,
 K % 128 == 0 and K >= 128, and takes any M >= 1: partial M/N tiles are range
 checked.
 
-kernelInstance(preshuffle_b, gfx) names the arch explicitly. No FlyDSL
-compiler imports are needed to read this table.
+IDs 4-7 are the same gfx942 kernel with a smaller tile: 4/5 128x256 and 6/7
+256x128 (plain/preshuffled B). They fill more CUs where 256x256 tiles leave
+some idle (small M or N, or a last partial round of tiles), at a lower MFMA
+efficiency per tile; the tuner picks per shape. BF16 outputs of all gfx942
+tiles are bit-for-bit equal, FP16 ones within 1 ulp.
+
+kernelInstance(preshuffle_b, gfx[, tile_m, tile_n]) names the arch
+explicitly. No FlyDSL compiler imports are needed to read this table.
 """
 
 from dataclasses import dataclass
@@ -37,23 +43,30 @@ class kernelInstance:
     preshuffle_b: bool
     # The arch the kernel is built for, which a tuned row must run on.
     gfx: str
+    # The WG tile; gfx950 has only 256x256, gfx942 also 128x256 and 256x128.
+    tile_m: int = TILE_M
+    tile_n: int = TILE_N
 
     @property
     def name(self) -> str:
         prefix = GFX942_KERNEL_PREFIX if self.gfx == "gfx942" else KERNEL_PREFIX
         return (
-            f"{prefix}{TILE_M}x{TILE_N}x{TILE_K}_F8_F8_B16_"
+            f"{prefix}{self.tile_m}x{self.tile_n}x{TILE_K}_F8_F8_B16_"
             f"ps{int(self.preshuffle_b)}"
         )
 
 
-# Candidate IDs are consecutive; --preshuffle selects the B layout. IDs 0/1 are
+# Candidate IDs are consecutive; --preshuffle selects the B layout. IDs 0-3 are
 # referenced by tuned CSVs: append new kernels, do not renumber.
 kernels_list = {
     0: kernelInstance(False, "gfx950"),
     1: kernelInstance(True, "gfx950"),
     2: kernelInstance(False, "gfx942"),
     3: kernelInstance(True, "gfx942"),
+    4: kernelInstance(False, "gfx942", 128, 256),
+    5: kernelInstance(True, "gfx942", 128, 256),
+    6: kernelInstance(False, "gfx942", 256, 128),
+    7: kernelInstance(True, "gfx942", 256, 128),
 }
 kernels_by_name = {ker_obj.name: ker_obj for ker_obj in kernels_list.values()}
 
@@ -64,18 +77,20 @@ def lds_bytes(K: int) -> int:
     return 8 * 16896 + 2 * 512 * 4
 
 
-def _gfx942_fits_shape(M: int, N: int, K: int, gfx: str) -> bool:
+def _gfx942_fits_shape(
+    M: int, N: int, K: int, gfx: str, tile_m: int, tile_n: int
+) -> bool:
     # LDS is a fixed 64 KiB (one K block of A and of B), gfx942's capacity.
     if gfx != "gfx942" or M <= 0 or N <= 0 or N % 16 or K < TILE_K or K % TILE_K:
         return False
     kb = K // TILE_K
     # The A/B/C descriptors start at their tile (i64 base), so their i32
-    # offsets and record counts span one tile: TILE*K bytes of A or of B
-    # (plain or preshuffled) and TILE_M rows of N*2 bytes of C. ScaleA[KB, M]
+    # offsets and record counts span one tile: tile*K bytes of A or of B
+    # (plain or preshuffled) and tile_m rows of N*2 bytes of C. ScaleA[KB, M]
     # and ScaleB[ceil(N/128), KB] are addressed whole with i32 offsets.
-    tiles = -(-M // TILE_M) * -(-N // TILE_N)
+    tiles = -(-M // tile_m) * -(-N // tile_n)
     return (
-        max(TILE_M * K, TILE_N * K, TILE_M * N * 2, kb * M * 4, -(-N // 128) * kb * 4)
+        max(tile_m * K, tile_n * K, tile_m * N * 2, kb * M * 4, -(-N // 128) * kb * 4)
         < 2**31
         # One 512-thread workgroup per tile in grid x; the dispatch packet
         # counts grid work-items in 32 bits.
@@ -87,7 +102,7 @@ def kernel_fits_shape(
     ker_obj: kernelInstance, M: int, N: int, K: int, gfx: str
 ) -> bool:
     if ker_obj.gfx == "gfx942":
-        return _gfx942_fits_shape(M, N, K, gfx)
+        return _gfx942_fits_shape(M, N, K, gfx, ker_obj.tile_m, ker_obj.tile_n)
     if gfx != "gfx950" or M <= 0 or N <= 0 or K < 256 or K % 256:
         return False
     if N % (16 if ker_obj.preshuffle_b else 8):

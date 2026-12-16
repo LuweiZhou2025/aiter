@@ -235,15 +235,22 @@ def test_gemm(
             ret["triton/ck"] = avg_d / avg_b
 
         # FlyDSL blockscale runs with FP32 scales, on shapes its tile fits: IDs 0/1
-        # on gfx950, IDs 2/3 on gfx942.
+        # on gfx950, IDs 2-7 (tiles 256x256, 128x256, 256x128) on gfx942.
         if get_gfx() in ("gfx942", "gfx950"):
             from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+                TILE_M,
+                TILE_N,
                 kernel_fits_shape,
-                kernelInstance,
+                kernels_list,
             )
 
-            flydsl_kernel = kernelInstance(ck_preshuffle, get_gfx())
-            if kernel_fits_shape(flydsl_kernel, m, n, k, get_gfx()):
+            for flydsl_kernel in kernels_list.values():
+                if (
+                    flydsl_kernel.gfx != get_gfx()
+                    or flydsl_kernel.preshuffle_b != ck_preshuffle
+                    or not kernel_fits_shape(flydsl_kernel, m, n, k, get_gfx())
+                ):
+                    continue
                 f, avg_f = run_flydsl(
                     x,
                     gemm_weight,
@@ -253,6 +260,14 @@ def test_gemm(
                     ck_preshuffle,
                     dtype,
                 )
+                tile = (flydsl_kernel.tile_m, flydsl_kernel.tile_n)
+                if tile != (TILE_M, TILE_N):
+                    tag = f"flydsl {tile[0]}x{tile[1]}"
+                    ret[f"{tag} us"] = avg_f
+                    ret[f"{tag} err"] = checkAllclose(
+                        a, f, msg=tag, catastrophic_check=True
+                    )
+                    continue
                 ret["flydsl us"] = avg_f
                 ret["flydsl TFLOPS"] = m * n * k * 2 / avg_f / 1e6
                 ret["flydsl TB/s"] = (x.nbytes + weight.nbytes) / avg_f / 1e6

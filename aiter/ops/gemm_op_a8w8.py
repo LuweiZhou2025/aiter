@@ -303,7 +303,7 @@ def gemm_a8w8_blockscale_flydsl(
         if ki.preshuffle_b != isBpreshuffled:
             raise ValueError("FlyDSL blockscale kernelName does not match the B layout")
         # The named kernel's arch must be the device's: IDs 0/1 are the gfx950
-        # kernel, IDs 2/3 the gfx942 one.
+        # kernel, IDs 2-7 the gfx942 one.
         gfx = get_gfx()
         assert (
             gfx == ki.gfx

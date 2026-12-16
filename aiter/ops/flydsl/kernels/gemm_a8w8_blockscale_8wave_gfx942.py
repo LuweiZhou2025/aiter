@@ -6,7 +6,8 @@
 
 The blockscale contract is ScaleA[KB, M] and ScaleB[ceil(N/128), KB], KB=K/128,
 with FP8 E4M3FNUZ A[M, K] and B[N, K]; ScaleA is x_scale transposed.
-The kernel uses a 256x256 WG tile, eight waves on a 2x4 grid, and 64 KiB LDS.
+The kernel uses a 256x256, 128x256 or 256x128 WG tile, eight waves on a 2x4
+grid, and up to 64 KiB LDS.
 Optional preshuffle_b consumes aiter.shuffle_weight(B, layout=(16, 16)) directly;
 only the B load and LDS write offsets change, both scale layouts stay unchanged.
 Needs N % 16 == 0, K % 128 == 0 and K >= 128; any M >= 1 works: the raw-buffer
@@ -23,6 +24,15 @@ later (one-stage load lead, "pf1"). Waves 4-7 trail waves 0-3 by one barrier,
 and each compute phase runs at s_setprio 3. ScaleA uses per-lane buffer loads;
 ScaleB uses scalar buffer loads (gemm_a8w8_blockscale_utils.s_buffer_load_dword)
 into SGPRs.
+
+The smaller tiles keep 32 MFMA per wave in each compute phase, so that it still
+covers the other wave group's memory phase. A 128x256 tile (two A packets) runs
+a K tile in two stages of one A packet against both 128-column B halves; a
+256x128 tile (two B packets, one ScaleB) runs it in two stages of two A packets
+against its B half. Every tile computes each C element the same way, so BF16
+outputs are bit-for-bit equal. FP16 outputs can differ by 1 ulp at FP16 ties:
+LLVM fuses the FIFO drain's FMAs with their FP16 conversion (v_fma_mix*_f16,
+one rounding), and which C elements are drained depends on the tile.
 
 Names and helpers follow the gfx950 8-wave kernel
 (gemm_a8w8_blockscale_8wave_gfx950.py). Global A/B loads go through
@@ -89,15 +99,25 @@ def compile_gemm_fp8_blockscale_gfx942(
     shuffle_weight(B, (16, 16))) as FP8 bytes, C[M, N] in BF16 or FP16, and
     FP32 ScaleA[K/128, M] and ScaleB[ceil(N/128), K/128], all contiguous. The
     kernel rebases A, B and C per tile in i64; C's dtype selects the epilogue.
+    (TILE_M, TILE_N) is (256, 256), (128, 256) or (256, 128); TILE_K is 128.
     """
-    assert (TILE_M, TILE_N, TILE_K) == (256, 256, 128)
+    assert (TILE_M, TILE_N, TILE_K) in (
+        (256, 256, 128),
+        (128, 256, 128),
+        (256, 128, 128),
+    )
     assert N % 16 == 0 and K >= TILE_K and K % TILE_K == 0
     BLOCK_K = TILE_K
-    # A and B tiles are four LDS packets of 64 rows x 128 bytes (8 KiB);
-    # stage p of a K tile computes A packet p.
+    # A and B tiles are LDS packets of 64 rows x 128 bytes (8 KiB); in a
+    # 256-row A tile stage p of a K tile computes A packet p.
     PACKET_ROWS = 64
     NUM_PACKETS = TILE_M // PACKET_ROWS
+    NUM_B_PACKETS = TILE_N // PACKET_ROWS
     PACKET_DWORDS = PACKET_ROWS * BLOCK_K // 4
+    # 128-column halves of the B tile (quadrant_n), one ScaleB row each.
+    N_HALVES = TILE_N // 128
+    # B prefetch slots: a 128-row A tile loads all four B packets in one stage.
+    B_SLOTS = 4 if NUM_PACKETS == 2 else 2
     # Per packet, each wave repeats its 16x16 MFMA tile twice along M (32 rows
     # apart) and, per 128-column half, twice along N (64 columns apart).
     PHASE_M_REP = 2
@@ -137,11 +157,12 @@ def compile_gemm_fp8_blockscale_gfx942(
         # conflict free.
         return row * (BLOCK_K // 4) + ((row ^ dwordx4_chunk) & 7) * 4
 
-    # A and B tiles use 32 KiB each (one K tile); 64 KiB in total.
+    # A and B tiles use up to 32 KiB each (one K tile). lds.a keeps 32 KiB for a
+    # 128-row A tile too: the epilogue stages 128 C rows through lds.a and lds.b.
     @fx.struct
     class LDS:
-        a: fx.Array[fx.Int32, NUM_PACKETS * PACKET_DWORDS, 16]
-        b: fx.Array[fx.Int32, NUM_PACKETS * PACKET_DWORDS, 16]
+        a: fx.Array[fx.Int32, 4 * PACKET_DWORDS, 16]
+        b: fx.Array[fx.Int32, NUM_B_PACKETS * PACKET_DWORDS, 16]
 
     @flyc.kernel(
         name=f"gemm_a8w8_blockscale_8wave_gfx942_ps{int(preshuffle_b)}_BM{TILE_M}_BN{TILE_N}_BK{TILE_K}",
@@ -202,10 +223,11 @@ def compile_gemm_fp8_blockscale_gfx942(
         # M/N; the K-tile offset goes in soffset.
         a_lane_row = tid // 8
         a_lane_chunk = tid % 8
-        a_src_offsets = [
+        row_src_offsets = [
             (a_lane_row + packet * PACKET_ROWS) * K + a_lane_chunk * 16
-            for packet in range_constexpr(NUM_PACKETS)
+            for packet in range_constexpr(max(NUM_PACKETS, NUM_B_PACKETS))
         ]
+        a_src_offsets = row_src_offsets[:NUM_PACKETS]
         ldsA_wr = _lds_dwords(a_lane_row, a_lane_chunk)
         if const_expr(preshuffle_b):
             # shuffle_weight's [N/16, K/128, 4k2, 2k1, 16n0, 16k0] layout: each
@@ -214,13 +236,13 @@ def compile_gemm_fp8_blockscale_gfx942(
                 (wave_id // 2 + packet * 4) * (16 * K)
                 + wave_id % 2 * 1024
                 + lane_id * 16
-                for packet in range_constexpr(NUM_PACKETS)
+                for packet in range_constexpr(NUM_B_PACKETS)
             ]
             ldsB_wr = _lds_dwords(
                 wave_id // 2 * 16 + lane_id % 16, wave_id % 2 * 4 + lane_id // 16
             )
         else:
-            b_src_offsets = a_src_offsets
+            b_src_offsets = row_src_offsets[:NUM_B_PACKETS]
             ldsB_wr = ldsA_wr
         # MFMA operand rows: lane_id % 16 selects the row, lane_id // 16 the
         # 16-byte chunk of each 64-byte K half. A and B share this K order,
@@ -261,28 +283,38 @@ def compile_gemm_fp8_blockscale_gfx942(
         scaleB_offsets[1] = (scaleB_offsets[1] < last_scaleB_offset).select(
             scaleB_offsets[1], last_scaleB_offset
         )
+        scaleB_offsets = scaleB_offsets[:N_HALVES]
 
         ### Allocate LDS.
         lds = fx.SharedAllocator().allocate(LDS).peek()
 
         ### Register tensors.
-        # a_prefetch_reg: four A packets; b_prefetch_reg: two B slots (packet % 2).
+        # a_prefetch_reg: the A packets; b_prefetch_reg: B slots (packet % B_SLOTS).
         # Both hold the next K tile in VGPRs until its LDS packet is free.
         # frag_B column quadrant_n * 4 + n0 * 2 + half_k: all B operands of a
         # K tile, read in stage 0.
         a_prefetch_reg = fx.make_rmem_tensor(
             fx.make_layout((4, NUM_PACKETS), (1, 4)), fx.Int32
         )
-        b_prefetch_reg = fx.make_rmem_tensor(fx.make_layout((4, 2), (1, 4)), fx.Int32)
-        frag_B = fx.make_rmem_tensor(fx.make_layout((4, 8), (1, 4)), fx.Int32)
-        # mfma_scaleA column slot * 2 + m0 (slot = packet % 2);
+        b_prefetch_reg = fx.make_rmem_tensor(
+            fx.make_layout((4, B_SLOTS), (1, 4)), fx.Int32
+        )
+        frag_B = fx.make_rmem_tensor(
+            fx.make_layout((4, 4 * N_HALVES), (1, 4)), fx.Int32
+        )
+        # mfma_scaleA column slot * 2 + m0 (slot = packet % 2), or for TILE_N =
+        # 128 stage * 4 + packet % 2 * 2 + m0 (one buffer per stage);
         # mfma_scaleB column slot * 2 + quadrant_n (slot = K tile % 2).
-        mfma_scaleA = fx.make_rmem_tensor(fx.make_layout((1, 4), (1, 1)), fx.Float32)
+        mfma_scaleA = fx.make_rmem_tensor(
+            fx.make_layout((1, 4 if N_HALVES == 2 else 8), (1, 1)), fx.Float32
+        )
         mfma_scaleB = fx.make_rmem_tensor(fx.make_layout((1, 4), (1, 1)), fx.Float32)
-        # frag_C column (packet * 2 + quadrant_n) * 4 + m0 * 2 + n0: the wave's
-        # 128x64 C tile. frag_P column m0 * 2 + n0: one 16-f32 FIFO of unscaled
+        # frag_C column (packet * N_HALVES + quadrant_n) * 4 + m0 * 2 + n0: the
+        # wave's C tile. frag_P column m0 * 2 + n0: one 16-f32 FIFO of unscaled
         # K128 partials. fifo_dq_scale column m0: ScaleA * ScaleB of FIFO pair m0.
-        frag_C = fx.make_rmem_tensor(fx.make_layout((4, 32), (1, 4)), fx.Float32)
+        frag_C = fx.make_rmem_tensor(
+            fx.make_layout((4, 4 * NUM_PACKETS * N_HALVES), (1, 4)), fx.Float32
+        )
         frag_P = fx.make_rmem_tensor(fx.make_layout((4, 4), (1, 4)), fx.Float32)
         fifo_dq_scale = fx.make_rmem_tensor(fx.make_layout((1, 2), (1, 1)), fx.Float32)
 
@@ -296,12 +328,12 @@ def compile_gemm_fp8_blockscale_gfx942(
 
         def lds_wr_B(packet):
             lds_view(lds.b.ptr, ldsB_wr + packet * PACKET_DWORDS).store(
-                b_prefetch_reg[None, packet % 2].load()
+                b_prefetch_reg[None, packet % B_SLOTS].load()
             )
 
         def lds_rd_B():
-            # Both 128-column B halves (two packets each) of the K tile.
-            for quadrant_n in range_constexpr(2):
+            # The 128-column B halves (two packets each) of the K tile.
+            for quadrant_n in range_constexpr(N_HALVES):
                 for n0 in range_constexpr(N_REP):
                     for half_k in range_constexpr(2):
                         frag_B[None, quadrant_n * 4 + n0 * 2 + half_k].store(
@@ -331,7 +363,7 @@ def compile_gemm_fp8_blockscale_gfx942(
             )
 
         def load_B(packet, ki):
-            b_prefetch_reg[None, packet % 2].store(
+            b_prefetch_reg[None, packet % B_SLOTS].store(
                 _buffer_load_dwordx4(b_rsrc, b_src_offsets[packet], ki * b_tile_k_bytes)
             )
 
@@ -348,11 +380,11 @@ def compile_gemm_fp8_blockscale_gfx942(
             return Vec.from_elements([fx.Float32(value)], fx.Float32)
 
         def load_scale_b(slot, ki):
-            # The two ScaleB values (quadrant_n 0/1) of K tile ki, into SGPRs.
+            # The ScaleB values (quadrant_n 0/1) of K tile ki, into SGPRs.
             # s_buffer_load_dword emits rocdl.ptr.s.buffer.load, which LLVM
             # tracks without the extra waits of the legacy intrinsic. The three
             # hints below keep the ISA of the former inline-asm loads.
-            for quadrant_n in range_constexpr(2):
+            for quadrant_n in range_constexpr(N_HALVES):
                 if const_expr(quadrant_n == 1):
                     # Keep the second address add between the loads: back to
                     # back they form an SMEM clause, which needs an s_nop when
@@ -393,83 +425,86 @@ def compile_gemm_fp8_blockscale_gfx942(
             rocdl.s_setprio(0)
             barrier()
 
-        def do_gemm(packet, tick, frag_A):
-            # One compute phase: A packet p against both B halves, 32 MFMA
-            # (2 quadrant_n x PHASE_M_REP x 4 K steps x N_REP), A and B swapped
-            # (D[n][m]). A half-phase is one quadrant_n (16 MFMA). frag_P holds
-            # its unscaled K128 partials; each MFMA is followed by one FP32 FMA
-            # that retires one element of an older partial into frag_C:
+        def do_half_phase(packet, quadrant_n, frag_A, a_slot, b_slot):
+            # A packet p against one 128-column B half: 16 MFMA (PHASE_M_REP x
+            # 4 K steps x N_REP), A and B swapped (D[n][m]). frag_P holds its
+            # unscaled K128 partials; each MFMA is followed by one FP32 FMA that
+            # retires one element of an older partial into frag_C:
             #   MFMA 0-7 (m0 = 0) retire FIFO pair 1 (partials 2-3) of the
             #   previous half-phase before m0 = 1 overwrites it;
             #   MFMA 8-15 (m0 = 1) retire this half-phase's pair 0.
-            # The last half-phase's pair 1 is drained after the K loop.
+            # Half-phases run in frag_C order, (packet, quadrant_n); the last
+            # one's pair 1 is drained after the K loop. The dequant scale is
+            # mfma_scaleA[a_slot + m0] * mfma_scaleB[b_slot].
             # Compiler-only sched_barrier fences keep 1 MFMA -> 1 FMA; the
             # launch's -packed-fp32-ops keeps the FMAs scalar.
+            c_unit = packet * N_HALVES + quadrant_n
+            previous_unit = (c_unit - 1) % (NUM_PACKETS * N_HALVES)
+            for m0 in range_constexpr(PHASE_M_REP):
+                for k_step in range_constexpr(4):
+                    half_k, word = divmod(k_step, 2)
+                    for n0 in range_constexpr(N_REP):
+                        p_col = m0 * N_REP + n0
+                        mfma_idx = m0 * 8 + k_step * 2 + n0
+                        b_value = Vec(
+                            frag_B[None, quadrant_n * 4 + n0 * 2 + half_k].load()
+                        ).bitcast(fx.Int64)[word]
+                        accumulator = (
+                            Vec.filled(4, 0.0, fx.Float32)
+                            if k_step == 0
+                            else Vec(frag_P[None, p_col].load())
+                        )
+                        # Raw MFMA, not an MMA atom with fx.gemm: one
+                        # instruction at a time on i64 words of the LDS
+                        # fragments with A and B swapped (D[n][m]), each
+                        # followed by one scale FMA under sched_barrier.
+                        frag_P[None, p_col].store(
+                            Vec(
+                                rocdl.mfma_f32_16x16x32_fp8_fp8(
+                                    T.f32x4,
+                                    [
+                                        b_value,
+                                        frag_A[m0][half_k][word],
+                                        accumulator,
+                                        0,
+                                        0,
+                                        0,
+                                    ],
+                                )
+                            )
+                        )
+                        # Keep MFMA -> FMA order: the FMA's partial then has
+                        # two MFMAs of XDL latency cover.
+                        rocdl.sched_barrier(0)
+                        if const_expr(mfma_idx == 0 or mfma_idx == 8):
+                            dq_scale_a = Vec(mfma_scaleA[None, a_slot + m0].load())[0]
+                            dq_scale_b = Vec(mfma_scaleB[None, b_slot].load())[0]
+                            dq_scale = dq_scale_a * dq_scale_b
+                            fifo_dq_scale[None, m0].store(
+                                Vec.from_elements([dq_scale], fx.Float32)
+                            )
+                        if const_expr(m0 == 0):
+                            retire_col, retire_pair = 2 + mfma_idx // 4, 1
+                            c_col = previous_unit * 4 + retire_col
+                        else:
+                            retire_col, retire_pair = (mfma_idx - 8) // 4, 0
+                            c_col = c_unit * 4 + retire_col
+                        sub_frag_C = frag_C[None, c_col]
+                        elem = mfma_idx % 4
+                        sub_frag_C[elem] = fx.fma(
+                            Vec(frag_P[None, retire_col].load())[elem],
+                            Vec(fifo_dq_scale[None, retire_pair].load())[0],
+                            sub_frag_C[elem],
+                        )
+                        rocdl.sched_barrier(0)
+
+        def do_gemm(packet, tick, frag_A):
+            # One compute phase of a 256-column tile: A packet p against both B
+            # halves, 32 MFMA in two half-phases (one per quadrant_n).
             for quadrant_n in range_constexpr(2):
-                b_slot = tick * 2 + quadrant_n
-                previous_packet = (
-                    (packet - 1) % NUM_PACKETS if quadrant_n == 0 else packet
+                do_half_phase(
+                    packet, quadrant_n, frag_A, packet % 2 * 2, tick * 2 + quadrant_n
                 )
-                for m0 in range_constexpr(PHASE_M_REP):
-                    a_slot = packet % 2 * 2 + m0
-                    for k_step in range_constexpr(4):
-                        half_k, word = divmod(k_step, 2)
-                        for n0 in range_constexpr(N_REP):
-                            p_col = m0 * N_REP + n0
-                            mfma_idx = m0 * 8 + k_step * 2 + n0
-                            b_value = Vec(
-                                frag_B[None, quadrant_n * 4 + n0 * 2 + half_k].load()
-                            ).bitcast(fx.Int64)[word]
-                            accumulator = (
-                                Vec.filled(4, 0.0, fx.Float32)
-                                if k_step == 0
-                                else Vec(frag_P[None, p_col].load())
-                            )
-                            # Raw MFMA, not an MMA atom with fx.gemm: one
-                            # instruction at a time on i64 words of the LDS
-                            # fragments with A and B swapped (D[n][m]), each
-                            # followed by one scale FMA under sched_barrier.
-                            frag_P[None, p_col].store(
-                                Vec(
-                                    rocdl.mfma_f32_16x16x32_fp8_fp8(
-                                        T.f32x4,
-                                        [
-                                            b_value,
-                                            frag_A[m0][half_k][word],
-                                            accumulator,
-                                            0,
-                                            0,
-                                            0,
-                                        ],
-                                    )
-                                )
-                            )
-                            # Keep MFMA -> FMA order: the FMA's partial then has
-                            # two MFMAs of XDL latency cover.
-                            rocdl.sched_barrier(0)
-                            if const_expr(mfma_idx == 0 or mfma_idx == 8):
-                                dq_scale_a = Vec(mfma_scaleA[None, a_slot].load())[0]
-                                dq_scale_b = Vec(mfma_scaleB[None, b_slot].load())[0]
-                                dq_scale = dq_scale_a * dq_scale_b
-                                fifo_dq_scale[None, m0].store(
-                                    Vec.from_elements([dq_scale], fx.Float32)
-                                )
-                            if const_expr(m0 == 0):
-                                retire_col, retire_pair = 2 + mfma_idx // 4, 1
-                                c_col = (
-                                    previous_packet * 2 + 1 - quadrant_n
-                                ) * 4 + retire_col
-                            else:
-                                retire_col, retire_pair = (mfma_idx - 8) // 4, 0
-                                c_col = (packet * 2 + quadrant_n) * 4 + retire_col
-                            sub_frag_C = frag_C[None, c_col]
-                            elem = mfma_idx % 4
-                            sub_frag_C[elem] = fx.fma(
-                                Vec(frag_P[None, retire_col].load())[elem],
-                                Vec(fifo_dq_scale[None, retire_pair].load())[0],
-                                sub_frag_C[elem],
-                            )
-                            rocdl.sched_barrier(0)
 
         def run_k_tile(tick, ki):
             # One K128 tile k in four stages; stage p computes A packet p.
@@ -541,10 +576,89 @@ def compile_gemm_fp8_blockscale_gfx942(
                 do_gemm(packet, tick, frag_A)
                 end_compute_phase()
 
+        def run_k_tile_m128(tick, ki):
+            # A 128x256 tile: one K128 tile k in two stages; stage p computes A
+            # packet p against both B halves. The four B packets of tile k+1
+            # load while stage 0 reads tile k's, and land in stage 1.
+            # | Stage | ds_write | ds_read | load A | load B | load scale    | MFMA x32  |
+            # |-------|----------|---------|--------|--------|---------------|-----------|
+            # | 0     | A1 (k)   | B0-3 A0 | A0     | B0-3   | SA1, SB (k+1) | A0 x B0-3 |
+            # | 1     | A0 B0-3  | A1      | A1     | -      | SA0 (k+1)     | A1 x B0-3 |
+            ki_next = (ki + 1 < num_tiles).select(ki + 1, num_tiles - 1)
+            tock = 1 - tick
+            for packet in range_constexpr(2):
+                lds_wr_A(1 - packet)
+                if const_expr(packet == 1):
+                    for b_packet in range_constexpr(NUM_B_PACKETS):
+                        lds_wr_B(b_packet)
+                rocdl.sched_barrier(0)
+                if const_expr(packet == 0):
+                    lds_rd_B()
+                frag_A = lds_rd_A(packet)
+                rocdl.sched_barrier(0)
+                for m0 in range_constexpr(PHASE_M_REP):
+                    if const_expr(packet == 0):
+                        mfma_scaleA[None, 2 + m0].store(load_scale_a(1, m0, ki))
+                    else:
+                        mfma_scaleA[None, m0].store(load_scale_a(0, m0, ki_next))
+                load_A(packet, ki_next)
+                if const_expr(packet == 0):
+                    for b_packet in range_constexpr(NUM_B_PACKETS):
+                        load_B(b_packet, ki_next)
+                begin_compute_phase()
+                if const_expr(packet == 0):
+                    load_scale_b(tock, ki_next)
+                    rocdl.sched_barrier(0)
+                do_gemm(packet, tick, frag_A)
+                end_compute_phase()
+
+        def run_k_tile_n128(tick, ki):
+            # A 256x128 tile: one K128 tile k in two stages; stage s computes A
+            # packets 2s and 2s+1 against the B half. ScaleA has one buffer per
+            # stage (mfma_scaleA column stage * 4 + packet % 2 * 2 + m0).
+            # | Stage | ds_write    | ds_read     | load A | load B | load scale      | MFMA x32       |
+            # |-------|-------------|-------------|--------|--------|-----------------|----------------|
+            # | 0     | A2 A3 (k)   | B0-1 A0 A1  | A0 A1  | B0 B1  | SA2-3, SB (k+1) | A0-1 x B0-1    |
+            # | 1     | A0 A1 B0 B1 | A2 A3       | A2 A3  | -      | SA0-1 (k+1)     | A2-3 x B0-1    |
+            ki_next = (ki + 1 < num_tiles).select(ki + 1, num_tiles - 1)
+            tock = 1 - tick
+            for stage in range_constexpr(2):
+                for packet in range_constexpr(2 - 2 * stage, 4 - 2 * stage):
+                    lds_wr_A(packet)
+                if const_expr(stage == 1):
+                    for b_packet in range_constexpr(NUM_B_PACKETS):
+                        lds_wr_B(b_packet)
+                rocdl.sched_barrier(0)
+                if const_expr(stage == 0):
+                    lds_rd_B()
+                frags_A = [lds_rd_A(2 * stage + sub) for sub in range_constexpr(2)]
+                rocdl.sched_barrier(0)
+                for sub in range_constexpr(2):
+                    for m0 in range_constexpr(PHASE_M_REP):
+                        if const_expr(stage == 0):
+                            scale = load_scale_a(2 + sub, m0, ki)
+                        else:
+                            scale = load_scale_a(sub, m0, ki_next)
+                        mfma_scaleA[None, (1 - stage) * 4 + sub * 2 + m0].store(scale)
+                for packet in range_constexpr(2 * stage, 2 * stage + 2):
+                    load_A(packet, ki_next)
+                if const_expr(stage == 0):
+                    for b_packet in range_constexpr(NUM_B_PACKETS):
+                        load_B(b_packet, ki_next)
+                begin_compute_phase()
+                if const_expr(stage == 0):
+                    load_scale_b(tock, ki_next)
+                    rocdl.sched_barrier(0)
+                for sub in range_constexpr(2):
+                    do_half_phase(
+                        2 * stage + sub, 0, frags_A[sub], stage * 4 + sub * 2, tick * 2
+                    )
+                end_compute_phase()
+
         ### Prologue: K tile 0 and its scales; zero C and the FIFO.
         for packet in range_constexpr(NUM_PACKETS):
             load_A(packet, 0)
-        for pair_begin in range_constexpr(0, NUM_PACKETS, 2):
+        for pair_begin in range_constexpr(0, NUM_B_PACKETS, 2):
             for packet in range_constexpr(pair_begin, pair_begin + 2):
                 load_B(packet, 0)
             for packet in range_constexpr(pair_begin, pair_begin + 2):
@@ -552,6 +666,10 @@ def compile_gemm_fp8_blockscale_gfx942(
             rocdl.sched_barrier(0)
         for m0 in range_constexpr(PHASE_M_REP):
             mfma_scaleA[None, m0].store(load_scale_a(0, m0, 0))
+        if const_expr(N_HALVES == 1):
+            # Stage 0 of a 256x128 tile also computes A packet 1.
+            for m0 in range_constexpr(PHASE_M_REP):
+                mfma_scaleA[None, 2 + m0].store(load_scale_a(1, m0, 0))
         load_scale_b(0, 0)
         for packet in range_constexpr(NUM_PACKETS):
             lds_wr_A(packet)
@@ -570,18 +688,24 @@ def compile_gemm_fp8_blockscale_gfx942(
 
         # Two K tiles per iteration alternate the ScaleB slots (tick/tock); an
         # odd num_tiles peels tile 0.
+        if const_expr(NUM_PACKETS == 2):
+            run_tile = run_k_tile_m128
+        elif const_expr(N_HALVES == 1):
+            run_tile = run_k_tile_n128
+        else:
+            run_tile = run_k_tile
         if const_expr(num_tiles % 2):
-            run_k_tile(0, fx.Int32(0))
+            run_tile(0, fx.Int32(0))
         for kidx in range(num_tiles // 2):
             kiter = fx.Int32(kidx) * 2 + num_tiles % 2
-            run_k_tile(num_tiles % 2, kiter)
-            run_k_tile(1 - num_tiles % 2, kiter + 1)
+            run_tile(num_tiles % 2, kiter)
+            run_tile(1 - num_tiles % 2, kiter + 1)
 
         # Drain the final FIFO pair: partials 2-3 of the last half-phase
-        # (packet 3, quadrant_n 1) have no later MFMA shadow.
+        # (last packet, last quadrant_n) have no later MFMA shadow.
         dq_scale = Vec(fifo_dq_scale[None, 1].load())[0]
         for p_col in range_constexpr(2, 4):
-            sub_frag_C = frag_C[None, ((NUM_PACKETS - 1) * 2 + 1) * 4 + p_col]
+            sub_frag_C = frag_C[None, (NUM_PACKETS * N_HALVES - 1) * 4 + p_col]
             partial = Vec(frag_P[None, p_col].load())
             for elem in range_constexpr(4):
                 sub_frag_C[elem] = fx.fma(partial[elem], dq_scale, sub_frag_C[elem])
@@ -593,22 +717,25 @@ def compile_gemm_fp8_blockscale_gfx942(
         assert out_dtype in (fx.BFloat16, fx.Float16)
         # The 64 KiB LDS is free after the K loop (the lower group's final
         # barrier above follows the upper group's last LDS read). The C tile
-        # goes through it in two 128-row halves, so each buffer_store_dwordx4
-        # writes two whole 512-byte rows; storing from the MFMA layout wrote
-        # 16 rows x 32 bytes per buffer_store_dwordx2, and all CUs storing at
-        # once backed those stores up. A row's 8-byte chunk c sits at
-        # c ^ (row % 16 * 2): the even XOR keeps 16-byte pairs together and
-        # spreads a wave's 16 rows over the banks.
+        # goes through it in 128-row halves, so each buffer_store_dwordx4
+        # writes whole rows (two 512-byte rows, or four 256-byte rows for
+        # TILE_N = 128); storing from the MFMA layout wrote 16 rows x 32 bytes
+        # per buffer_store_dwordx2, and all CUs storing at once backed those
+        # stores up. A row's 8-byte chunk c sits at c ^ (row % 16 * 2): the
+        # even XOR keeps 16-byte pairs together and spreads a wave's 16 rows
+        # over the banks.
+        row_lanes = TILE_N // 8  # lanes per staged row, 16 bytes each
+        store_rows = 64 // row_lanes
         stage_chunk = wave_n * 4 + lane_id // 16
         stage_swizzle = lane_id % 16 * 2
-        read_row = wave_id * 16 + lane_id // 32
-        store_col = col_base + lane_id % 32 * 8
-        # A staged C row: TILE_N 16-bit elements. Rows 64-127 of a half land in
-        # lds.b, which directly follows lds.a.
+        read_row = wave_id * 16 + lane_id // row_lanes
+        store_col = col_base + lane_id % row_lanes * 8
+        # A staged C row: TILE_N 16-bit elements. Rows 64-127 of a 256-column
+        # half land in lds.b, which directly follows lds.a.
         row_dwords = TILE_N // 2
-        for half in range_constexpr(2):
+        for half in range_constexpr(TILE_M // 128):
             for packet in range_constexpr(2 * half, 2 * half + 2):
-                for quadrant_n in range_constexpr(2):
+                for quadrant_n in range_constexpr(N_HALVES):
                     for m0 in range_constexpr(PHASE_M_REP):
                         for n0 in range_constexpr(N_REP):
                             row = (
@@ -620,7 +747,9 @@ def compile_gemm_fp8_blockscale_gfx942(
                             acc = Vec(
                                 frag_C[
                                     None,
-                                    (packet * 2 + quadrant_n) * 4 + m0 * N_REP + n0,
+                                    (packet * N_HALVES + quadrant_n) * 4
+                                    + m0 * N_REP
+                                    + n0,
                                 ].load()
                             )
                             if const_expr(out_dtype == fx.BFloat16):
@@ -652,11 +781,11 @@ def compile_gemm_fp8_blockscale_gfx942(
                             ).store(packed)
             rocdl.s_waitcnt(lgkmcnt=0)
             barrier()
-            for step in range_constexpr(8):
-                row = read_row + step * 2
+            for step in range_constexpr(16 // store_rows):
+                row = read_row + step * store_rows
                 value = lds_view(
                     lds.a.ptr,
-                    row * row_dwords + ((lane_id % 32 * 2) ^ (row % 16 * 2)) * 2,
+                    row * row_dwords + ((lane_id % row_lanes * 2) ^ (row % 16 * 2)) * 2,
                 ).load()
                 # N % 16 == 0: each eight-element store is fully in or out.
                 byte_offset = (store_col < N).select(
@@ -672,7 +801,7 @@ def compile_gemm_fp8_blockscale_gfx942(
                     fx.Int32(0).ir_value(),
                     aux=ir.IntegerAttr.get(T.i32, 0),
                 )
-            if const_expr(half == 0):
+            if const_expr(half + 1 < TILE_M // 128):
                 # The second half overwrites the rows just read.
                 rocdl.s_waitcnt(lgkmcnt=0)
                 barrier()
