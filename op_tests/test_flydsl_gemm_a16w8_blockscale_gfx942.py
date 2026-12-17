@@ -4,10 +4,11 @@
 and Out and the 128x128 block-scaled E4M3FNUZ weight of the gfx942 blockscale GEMMs
 (``shuffle_weight(.., (16, 16))`` bytes [N, KP], FP32 scales [ceil(N / 128), KP / 128]).
 
-Checks every tuned row of ``TUNED_CONFIGS`` and the default configuration (K tails,
-partial N tiles, several M tiles) against an FP32 torch reference, that one wrong
-block scale is caught, and CUDA-graph replay; then reports the kernel time and weight
-bandwidth of the DeepSeek-V4.1-Flash decode shapes.
+Checks every tuned row of ``TUNED_CONFIGS``, the default configuration (K tails,
+partial N tiles, several M tiles) and the 4/8-row M tile, N-group and split-K
+options against an FP32 torch reference, that one wrong block scale is caught,
+and CUDA-graph replay; then reports the kernel time and weight bandwidth of the
+DeepSeek-V4.1-Flash decode shapes.
 """
 
 import argparse
@@ -114,6 +115,24 @@ def test_default_config():
         check(m, n, k)
 
 
+def test_config_variants():
+    """Options the tuned rows may not cover: 4- and 8-row M tiles (with rows past
+    M), N-group waves sharing each X window through LDS (NG), and K split over
+    workgroups (SK, with a K tail and a partial N tile), each SK case run twice:
+    a launch must leave its counters at zero for the next."""
+    for m, n, k, config in (
+        (3, 1152, 5120, (16, 4, 8, 3)),
+        (13, 4096, 1280, (16, 8, 4, 3)),
+        (33, 8192, 1280, (64, 32, 2, 3, 1, 2)),
+        (64, 5120, 2048, (64, 32, 1, 3, 1, 4)),
+        (5, 576, 5120, (16, 4, 4, 3, 4)),
+        (5, 576, 5120, (16, 4, 4, 3, 4)),
+        (17, 1040, 1056, (32, 16, 2, 3, 3)),
+        (17, 1040, 1056, (32, 16, 2, 3, 3)),
+    ):
+        check(m, n, k, config)
+
+
 def test_wrong_scale_caught():
     """The check must catch one wrong block scale: double scale block (0, 0) and the
     rows it covers must fail the tolerance."""
@@ -169,6 +188,7 @@ def main():
     args = parser.parse_args()
     test_tuned_rows()
     test_default_config()
+    test_config_variants()
     test_wrong_scale_caught()
     test_graph_replay()
     if not args.no_perf:

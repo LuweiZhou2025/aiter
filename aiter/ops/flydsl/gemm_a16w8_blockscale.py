@@ -16,77 +16,89 @@ from .kernels.gemm_a16w8_blockscale_gfx942 import config_ok
 
 _FP8_STORAGE = (torch.float8_e4m3fnuz, torch.int8, torch.uint8)
 
-# (N_TILE, M_TILE, KW, D) tuned on MI300X (304 CUs) for the DeepSeek-V4.1-Flash
-# TP4 / TP8 decode shapes: cu_num -> (N, K) -> ((largest M, config), ...), the
-# first row whose M bound covers M. Best of a sweep, re-timed: cold weights (each
-# launch reads its own copy), workgroup timestamps in CUDA-graph replays.
+# (N_TILE, M_TILE, KW, D[, SK[, NG]]) tuned on MI300X (304 CUs) for the
+# DeepSeek-V4.1-Flash TP4 / TP8 decode shapes: cu_num -> (N, K) -> ((largest M,
+# config), ...), the first row whose M bound covers M. Best of a sweep, re-timed:
+# cold weights (each launch reads its own copy), workgroup timestamps and
+# per-launch time in CUDA-graph replays. An M tile under M re-reads the weights
+# from L2 only while the grid fits the CUs at once (not engram: M tile >= M).
 TUNED_CONFIGS = {
     304: {
         (576, 5120): (  # shared expert w13, TP8
-            (4, (16, 16, 8, 3)),
+            (16, (16, 4, 8, 3)),
             (64, (16, 16, 4, 5)),
         ),
-        (1152, 5120): ((64, (16, 16, 4, 5)),),  # shared expert w13, TP4
+        (1152, 5120): (  # shared expert w13, TP4
+            (8, (16, 4, 8, 3)),
+            (16, (16, 8, 8, 3)),
+            (64, (16, 16, 4, 5)),
+        ),
         (1792, 5120): (  # wqkv_a
-            (4, (16, 16, 4, 5)),
-            (8, (16, 16, 4, 7)),
-            (16, (16, 16, 8, 5)),
-            (32, (16, 16, 4, 3)),
+            (8, (16, 4, 8, 3)),
+            (16, (16, 8, 4, 5)),
+            (32, (16, 16, 8, 1)),
             (64, (32, 16, 4, 3)),
         ),
         (4096, 1280): (  # wq_b TP8, indexer wq_b
-            (16, (16, 16, 2, 7)),
+            (4, (16, 4, 4, 3)),
+            (8, (16, 8, 4, 3)),
+            (16, (16, 16, 4, 3)),
             (32, (32, 16, 4, 3)),
             (64, (32, 32, 4, 1)),
         ),
         (5120, 288): (  # shared expert w2, TP8
-            (4, (32, 16, 2, 5)),
-            (8, (32, 16, 2, 7)),
-            (32, (16, 16, 2, 5)),
-            (64, (32, 16, 2, 3)),
+            (4, (16, 4, 4, 5)),
+            (8, (16, 8, 4, 5)),
+            (16, (32, 16, 2, 3)),
+            (32, (16, 16, 2, 3)),
+            (64, (64, 32, 1, 3, 1, 4)),
         ),
         (5120, 576): (  # shared expert w2, TP4
-            (4, (32, 16, 4, 3)),
-            (8, (32, 16, 2, 5)),
-            (16, (32, 16, 4, 7)),
-            (32, (16, 16, 2, 1)),
-            (64, (32, 16, 2, 1)),
+            (4, (32, 4, 4, 3)),
+            (8, (32, 8, 4, 5)),
+            (16, (32, 16, 4, 3)),
+            (32, (64, 16, 2, 3, 1, 2)),
+            (64, (64, 32, 1, 3, 1, 4)),
         ),
         (5120, 1024): (  # wo_b, TP8
-            (4, (32, 16, 4, 1)),
-            (8, (16, 16, 8, 1)),
-            (16, (32, 16, 8, 3)),
+            (4, (32, 4, 8, 3)),
+            (8, (32, 8, 8, 3)),
+            (16, (32, 16, 4, 1)),
             (32, (64, 16, 4, 1)),
-            (64, (64, 32, 8, 1)),
+            (64, (64, 32, 2, 3, 1, 4)),
         ),
         (5120, 2048): (  # wo_b, TP4
-            (4, (32, 16, 4, 5)),
+            (4, (32, 4, 4, 3)),
+            (8, (32, 8, 4, 3)),
             (16, (32, 16, 8, 1)),
-            (32, (32, 32, 4, 1)),
-            (64, (64, 32, 8, 1)),
-        ),
-        (8192, 1280): (  # wq_b, TP4
-            (16, (32, 16, 2, 5)),
             (32, (64, 16, 4, 1)),
             (64, (64, 32, 4, 1)),
         ),
+        (8192, 1280): (  # wq_b, TP4
+            (8, (16, 16, 4, 1)),
+            (16, (32, 16, 2, 5)),
+            (32, (32, 32, 4, 1)),
+            (64, (64, 32, 4, 1)),
+        ),
         (25600, 6144): (  # engram wkv
-            (8, (16, 16, 8, 3)),
-            (16, (32, 16, 8, 1)),
-            (64, (32, 32, 4, 1)),
+            (8, (32, 8, 8, 3)),
+            (16, (32, 16, 4, 3)),
+            (32, (128, 32, 4, 1, 1, 2)),
+            (64, (128, 64, 2, 1, 1, 4)),
         ),
     },
 }
 
 
 def default_config(M: int, N: int, KP: int, cu_num: int) -> tuple:
-    """(N_TILE, M_TILE, KW, D) of an untuned shape: 16-row M tiles (32-row above
-    M = 32 once 32 x 16 tiles outnumber the CUs; extra M tiles re-read the
-    weights from L2); the widest N tile (32 at most up to M = 16) with workgroups
-    for half the CUs; 4 waves; 6 windows in flight per wave with 16-row M tiles
-    below 64-row N tiles, else 2, within ~160 VGPRs of loaded operands (4 per 16
-    weight rows, 8 per 16 X rows)."""
-    m_tile = 16
+    """(N_TILE, M_TILE, KW, D) of an untuned shape: 4- and 8-row M tiles up to
+    M = 8, else 16-row (32-row above M = 32 once 32 x 16 tiles outnumber the CUs;
+    extra M tiles re-read the weights from L2); the widest N tile (32 at most up
+    to M = 16) with workgroups for half the CUs; 4 waves; 6 windows in flight per
+    wave with 16-row M tiles below 64-row N tiles, else 2, within ~160 VGPRs of
+    loaded operands (4 per 16 weight rows, 8 per 16 X rows, 4 for a 4/8-row
+    tile)."""
+    m_tile = 4 if M <= 4 else 8 if M <= 8 else 16
     if M > 32 and -(-N // 32) * -(-M // 16) > cu_num:
         m_tile = 32
     m_tiles = -(-M // m_tile)
@@ -95,15 +107,15 @@ def default_config(M: int, N: int, KP: int, cu_num: int) -> tuple:
         if -(-N // cand) * m_tiles >= cu_num // 2:
             n_tile = cand
             break
-    d = 5 if m_tile == 16 and n_tile < 64 else 1
-    while d > 0 and (d + 1) * (4 * n_tile // 16 + 8 * m_tile // 16) > 160:
+    d = 5 if m_tile <= 16 and n_tile < 64 else 1
+    while d > 0 and (d + 1) * (4 * n_tile // 16 + max(4, 8 * m_tile // 16)) > 160:
         d -= 2
     return n_tile, m_tile, 4, d
 
 
 def select_config(M: int, N: int, K: int, KP: int, cu_num: int) -> tuple:
-    """The tuned (N_TILE, M_TILE, KW, D) of (N, K) and M on this CU count, else
-    ``default_config``."""
+    """The tuned (N_TILE, M_TILE, KW, D[, SK[, NG]]) of (N, K) and M on this CU
+    count, else ``default_config``."""
     for bound, config in TUNED_CONFIGS.get(cu_num, {}).get((N, K), ()):
         if M <= bound:
             return config
@@ -111,14 +123,40 @@ def select_config(M: int, N: int, K: int, KP: int, cu_num: int) -> tuple:
 
 
 @functools.lru_cache(maxsize=1024)
-def _compile(N, K, KP, n_tile, m_tile, kw, d, device_index):
+def _compile(N, K, KP, n_tile, m_tile, kw, d, device_index, sk=1, ng=1):
     from .kernels.gemm_a16w8_blockscale_gfx942 import (
         compile_gemm_a16w8_blockscale_gfx942,
     )
 
     return compile_gemm_a16w8_blockscale_gfx942(
-        N=N, K=K, KP=KP, N_TILE=n_tile, M_TILE=m_tile, KW=kw, D=d
+        N=N, K=K, KP=KP, N_TILE=n_tile, M_TILE=m_tile, KW=kw, D=d, SK=sk, NG=ng
     )
+
+
+# (device, stream, N, N_TILE, M_TILE, SK) -> (FP32 partials, int32 counters).
+_WORKSPACES = {}
+
+
+def split_k_buffers(N: int, n_tile: int, m_tile: int, sk: int, M: int, device):
+    """The split-K partials and counters of this stream (the counters start at
+    zero and every launch leaves them at zero), sized for at least 64 rows.
+    Allocated outside any graph capture: run the GEMM once on the capture
+    stream before capturing it."""
+    from aiter.utility.graph_alloc import persistent_alloc
+
+    from .kernels.gemm_a16w8_blockscale_gfx942 import split_k_workspace
+
+    stream = torch.cuda.current_stream(device).cuda_stream
+    key = (device.index, stream, N, n_tile, m_tile, sk)
+    work, counters = _WORKSPACES.get(key, (None, None))
+    parts, groups = split_k_workspace(N, n_tile, m_tile, sk, M)
+    if work is None or work.numel() < parts:
+        parts, groups = split_k_workspace(N, n_tile, m_tile, sk, max(M, 64))
+        with persistent_alloc(device):
+            work = torch.empty(parts, dtype=torch.float32, device=device)
+            counters = torch.zeros(groups, dtype=torch.int32, device=device)
+        _WORKSPACES[key] = (work, counters)
+    return work, counters
 
 
 def run_gemm_a16w8_blockscale(
@@ -133,7 +171,8 @@ def run_gemm_a16w8_blockscale(
     X: BF16 [M, K] contiguous. WQ: shuffle_weight(.., (16, 16)) E4M3FNUZ (or
     int8 / uint8 storage) [N, KP], KP = K rounded up to 128 with zero columns
     past K. w_scale: FP32 [ceil(N / 128), KP / 128]. config: (N_TILE, M_TILE,
-    KW, D), default ``default_config``.
+    KW, D[, SK[, NG]]), default ``select_config``; SK > 1 splits K over SK
+    workgroups (see ``split_k_buffers``), NG > 1 the N tile over NG wave groups.
     """
     from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
@@ -161,13 +200,18 @@ def run_gemm_a16w8_blockscale(
         config = select_config(M, N, K, KP, cu_num)
     if not config_ok(N, K, KP, *config):
         raise ValueError(f"unsupported configuration {config} for N={N} K={K} KP={KP}")
+    n_tile, m_tile, kw, d, sk, ng = (*config, 1, 1)[:6]
+    split = ()
+    if sk > 1:
+        split = split_k_buffers(N, n_tile, m_tile, sk, M, X.device)
     with torch.cuda.device(X.device):
         _run_compiled(
-            _compile(N, K, KP, *config, X.device.index),
+            _compile(N, K, KP, n_tile, m_tile, kw, d, X.device.index, sk, ng),
             X,
             WQ.view(torch.int8),
             Out,
             w_scale.contiguous().view(-1),
+            *split,
             M,
             current_stream_arg(X.device),
         )
