@@ -42,8 +42,11 @@ from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.kernels_common import ceildiv
 
-# Non-temporal weight loads: a decode GEMM reads every weight byte once.
+# Cache policy bits (gfx942: 1 sc0, 2 nt, 16 sc1). Read-once weights: nt (7-18% over
+# cached; sc0 / sc1 change nothing). X, re-read by every N tile, stays cached.
 W_CACHE_MOD = 2
+X_CACHE_MOD = 0
+OUT_CACHE_MOD = 0
 # A voffset past every buffer's num_records: the load reads 0, the store is dropped.
 OOB = -(2**31)
 N_TILES = (16, 32, 64, 128)
@@ -108,17 +111,29 @@ def _realtime():
 
 
 def compile_gemm_a16w8_blockscale_gfx942(
-    *, N, K, KP, N_TILE, M_TILE, KW, D, stamps=False
+    *,
+    N,
+    K,
+    KP,
+    N_TILE,
+    M_TILE,
+    KW,
+    D,
+    stamps=False,
+    cache=(W_CACHE_MOD, X_CACHE_MOD, OUT_CACHE_MOD),
 ):
     """Launcher ``launch(X, WQ, Out, w_scale, M, stream)`` for one (N, K, KP) and
     configuration: X [M, K] BF16, WQ the shuffled FP8 bytes [N, KP], Out [M, N]
     BF16, w_scale FP32 [ceil(N / 128), KP / 128], all contiguous. Grid:
-    ceil(N / N_TILE) * ceil(M / M_TILE) workgroups of 64 * KW threads.
+    ceil(N / N_TILE) (rounded up to 8 when M > M_TILE) * ceil(M / M_TILE)
+    workgroups of 64 * KW threads. cache: the
+    (weight load, X load, Out store) cache policy bits.
 
     stamps (benchmarks): ``launch(X, WQ, Out, w_scale, stamps, M, stream)``, where
     workgroup b writes s_memrealtime at its start and after its stores complete to
     the int64 stamps[2 b], stamps[2 b + 1]."""
     assert config_ok(N, K, KP, N_TILE, M_TILE, KW, D), (N, K, KP, N_TILE, M_TILE, KW, D)
+    W_CACHE, X_CACHE, OUT_CACHE = cache
     B_H = N_TILE // 16  # 16-row weight groups of the tile
     A_V = M_TILE // 16  # 16-row X blocks of the tile
     TILES = B_H * A_V  # 16x16 output tiles of a wave
@@ -126,6 +141,16 @@ def compile_gemm_a16w8_blockscale_gfx942(
     STEPS = ceildiv(WIN, KW)  # windows per wave
     KB = KP // 128  # scale blocks per scale row
     NT = ceildiv(N, N_TILE)
+    # Grid x: the N tiles, rounded up to 8 with several M tiles (grid y), so the M
+    # tiles of an N tile share an XCD under round-robin dispatch and read the
+    # weights from memory once (into its L2).
+    NT_GRID = ceildiv(NT, 8) * 8
+
+    def n_stride(M):
+        if NT_GRID == NT:
+            return NT
+        return (M > M_TILE).select(NT_GRID, NT)
+
     STAGE_DWORDS = A_V * 512  # a wave's X slot
     stage_bytes, reduce_bytes = _lds_bytes(N_TILE, M_TILE, KW)
     SEPARATE = KW > 1 and stage_bytes + reduce_bytes <= SEPARATE_REDUCE_BYTES
@@ -159,15 +184,18 @@ def compile_gemm_a16w8_blockscale_gfx942(
         q16 = lane // 16
         # Wave-uniform in an SGPR: the window offsets below go in soffset.
         wave = fx.Int32(rocdl.readfirstlane(T.i32, (tid // 64).ir_value()))
-        bid = fx.block_idx.x
-        n_tile = bid % NT
-        m_tile = bid // NT
+        n_tile = fx.Int32(fx.block_idx.x)
+        m_tile = fx.Int32(fx.block_idx.y)
         n_base = n_tile * N_TILE
         m_base = m_tile * M_TILE
         n_left = N - n_base
         n_rows = (n_left < N_TILE).select(n_left, N_TILE)
         m_left = M - m_base
         m_rows = (m_left < M_TILE).select(m_left, M_TILE)
+        if const_expr(NT_GRID > NT):
+            # Padding workgroup: zero loads, dropped stores (scalar selects, no VALU clamp).
+            n_rows = (n_tile < NT).select(n_rows, 0)
+            m_rows = (n_tile < NT).select(m_rows, 0)
 
         # Rebase X, WQ and Out per tile in i64; the buffer ranges zero (or drop)
         # rows past M and N.
@@ -228,14 +256,14 @@ def compile_gemm_a16w8_blockscale_gfx942(
                 voff = w_voff[b]
                 if const_expr(past_kp):
                     voff = (g < WIN).select(voff, OOB)
-                w_ops.append(_load_x4(w_rsrc, voff, g * 1024, W_CACHE_MOD))
+                w_ops.append(_load_x4(w_rsrc, voff, g * 1024, W_CACHE))
             x_ops = []
             for a in range_constexpr(A_V):
                 for h in range_constexpr(2):
                     voff = x_voff[a][h]
                     if const_expr(past_k):
                         voff = (g * 64 + x_chunk[h] * 8 < K).select(voff, OOB)
-                    x_ops.append(_load_x4(x_rsrc, voff, g * 128))
+                    x_ops.append(_load_x4(x_rsrc, voff, g * 128, X_CACHE))
             return w_ops, x_ops
 
         # The wave's block scales in one VMEM load, lane j holding step j's
@@ -381,7 +409,7 @@ def compile_gemm_a16w8_blockscale_gfx942(
                 out_rsrc,
                 fx.Int32(voff).ir_value(),
                 fx.Int32(0).ir_value(),
-                aux=ir.IntegerAttr.get(T.i32, 0),
+                aux=ir.IntegerAttr.get(T.i32, OUT_CACHE),
             )
 
         if const_expr(KW == 1):
@@ -440,12 +468,16 @@ def compile_gemm_a16w8_blockscale_gfx942(
             rocdl.s_barrier()
             t_end = _realtime()
             if tid == 0:
+                bid = m_tile * fx.Int32(fx.grid_dim.x) + n_tile
                 block = fx.add_offset(fx.get_iter(argStamps), fx.Int64(bid) * 2)
                 out = fx.make_view(block, fx.make_layout(2, 1))
                 out[0] = t_start
                 out[1] = t_end
 
-    name = kernel_name(N, K, KP, N_TILE, M_TILE, KW, D) + ("_stamps" if stamps else "")
+    name = kernel_name(N, K, KP, N_TILE, M_TILE, KW, D)
+    if tuple(cache) != (W_CACHE_MOD, X_CACHE_MOD, OUT_CACHE_MOD):
+        name += "_cache" + "_".join(map(str, cache))
+    name += "_stamps" if stamps else ""
 
     if stamps:
 
@@ -471,7 +503,7 @@ def compile_gemm_a16w8_blockscale_gfx942(
             stream: fx.Stream = fx.Stream(None),  # noqa: B008
         ):
             gemm_kernel_stamps(X, WQ, Out, w_scale, stamps_out, M).launch(
-                grid=(ceildiv(M, M_TILE) * NT, 1, 1),
+                grid=(n_stride(M), ceildiv(M, M_TILE), 1),
                 block=(64 * KW, 1, 1),
                 stream=stream,
             )
@@ -499,7 +531,7 @@ def compile_gemm_a16w8_blockscale_gfx942(
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         gemm_kernel(X, WQ, Out, w_scale, M).launch(
-            grid=(ceildiv(M, M_TILE) * NT, 1, 1),
+            grid=(n_stride(M), ceildiv(M, M_TILE), 1),
             block=(64 * KW, 1, 1),
             stream=stream,
         )

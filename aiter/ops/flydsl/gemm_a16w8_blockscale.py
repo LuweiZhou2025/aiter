@@ -24,20 +24,15 @@ TUNED_CONFIGS = {
     304: {
         (576, 5120): (  # shared expert w13, TP8
             (4, (16, 16, 8, 3)),
-            (16, (16, 16, 4, 5)),
-            (32, (16, 16, 8, 7)),
-            (64, (16, 32, 16, 3)),
+            (64, (16, 16, 4, 5)),
         ),
-        (1152, 5120): (  # shared expert w13, TP4
-            (32, (16, 16, 4, 5)),
-            (64, (16, 32, 4, 3)),
-        ),
+        (1152, 5120): ((64, (16, 16, 4, 5)),),  # shared expert w13, TP4
         (1792, 5120): (  # wqkv_a
             (4, (16, 16, 4, 5)),
             (8, (16, 16, 4, 7)),
             (16, (16, 16, 8, 5)),
             (32, (16, 16, 4, 3)),
-            (64, (16, 32, 4, 3)),
+            (64, (32, 16, 4, 3)),
         ),
         (4096, 1280): (  # wq_b TP8, indexer wq_b
             (16, (16, 16, 2, 7)),
@@ -48,14 +43,14 @@ TUNED_CONFIGS = {
             (4, (32, 16, 2, 5)),
             (8, (32, 16, 2, 7)),
             (32, (16, 16, 2, 5)),
-            (64, (16, 32, 2, 1)),
+            (64, (32, 16, 2, 3)),
         ),
         (5120, 576): (  # shared expert w2, TP4
             (4, (32, 16, 4, 3)),
             (8, (32, 16, 2, 5)),
             (16, (32, 16, 4, 7)),
             (32, (16, 16, 2, 1)),
-            (64, (16, 32, 2, 1)),
+            (64, (32, 16, 2, 1)),
         ),
         (5120, 1024): (  # wo_b, TP8
             (4, (32, 16, 4, 1)),
@@ -85,12 +80,15 @@ TUNED_CONFIGS = {
 
 
 def default_config(M: int, N: int, KP: int, cu_num: int) -> tuple:
-    """(N_TILE, M_TILE, KW, D) of an untuned shape: 16-row M tiles up to M = 32
-    (32 above); the widest N tile (32 at most up to M = 16) with workgroups for
-    half the CUs; 4 waves; 6 windows in flight per wave with 16-row M tiles below
-    64-row N tiles, else 2, within ~160 VGPRs of loaded operands (4 per 16 weight
-    rows, 8 per 16 X rows)."""
-    m_tile = 16 if M <= 32 else 32
+    """(N_TILE, M_TILE, KW, D) of an untuned shape: 16-row M tiles (32-row above
+    M = 32 once 32 x 16 tiles outnumber the CUs; extra M tiles re-read the
+    weights from L2); the widest N tile (32 at most up to M = 16) with workgroups
+    for half the CUs; 4 waves; 6 windows in flight per wave with 16-row M tiles
+    below 64-row N tiles, else 2, within ~160 VGPRs of loaded operands (4 per 16
+    weight rows, 8 per 16 X rows)."""
+    m_tile = 16
+    if M > 32 and -(-N // 32) * -(-M // 16) > cu_num:
+        m_tile = 32
     m_tiles = -(-M // m_tile)
     n_tile = 16
     for cand in (64, 32) if M > 16 else (32,):
