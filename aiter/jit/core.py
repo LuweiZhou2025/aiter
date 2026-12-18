@@ -120,6 +120,11 @@ AITER_CONFIG_GEMM_A6W6 = os.getenv(
     f"{AITER_ROOT_DIR}/aiter/configs/a6w6_blockscale_tuned_gemm.csv",
 )
 
+AITER_CONFIG_GEMM_A16W8_BLOCKSCALE = os.getenv(
+    "AITER_CONFIG_GEMM_A16W8_BLOCKSCALE",
+    f"{AITER_ROOT_DIR}/aiter/configs/a16w8_blockscale_tuned_gemm.csv",
+)
+
 AITER_CONFIG_GEMM_A6W4_ASM = (
     os.getenv("AITER_CONFIG_GEMM_A6W4_ASM", "").strip()
     or f"{AITER_ROOT_DIR}/aiter/configs/a6w4_asm_tuned_gemm.csv"
@@ -350,6 +355,14 @@ class AITER_CONFIG:
             "AITER_CONFIG_GEMM_A6W6",
             AITER_CONFIG_GEMM_A6W6,
             "a6w6_blockscale_tuned_gemm",
+        )
+
+    @property
+    def AITER_CONFIG_GEMM_A16W8_BLOCKSCALE_FILE(self):
+        return self.get_config_file(
+            "AITER_CONFIG_GEMM_A16W8_BLOCKSCALE",
+            AITER_CONFIG_GEMM_A16W8_BLOCKSCALE,
+            "a16w8_blockscale_tuned_gemm",
         )
 
     @property

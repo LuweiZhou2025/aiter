@@ -8,6 +8,8 @@ the 128x128 block-scaled FP8 weight of the gfx942 blockscale GEMM
 """
 
 import functools
+import os
+import re
 
 import torch
 from torch import Tensor
@@ -16,78 +18,59 @@ from .kernels.gemm_a16w8_blockscale_gfx942 import config_ok
 
 _FP8_STORAGE = (torch.float8_e4m3fnuz, torch.int8, torch.uint8)
 
-# (N_TILE, M_TILE, KW, D[, SK[, NG]]) tuned on MI300X (304 CUs) for the
-# DeepSeek-V4.1-Flash TP4 / TP8 decode shapes: cu_num -> (N, K) -> ((largest M,
-# config), ...), the first row whose M bound covers M. Best of a sweep, re-timed:
-# cold weights (each launch reads its own copy), workgroup timestamps and
-# per-launch time in CUDA-graph replays. An M tile under M re-reads the weights
-# from L2 only while the grid fits the CUs at once (not engram: M tile >= M).
-TUNED_CONFIGS = {
-    304: {
-        (576, 5120): (  # shared expert w13, TP8
-            (16, (16, 4, 8, 3)),
-            (64, (16, 16, 4, 5)),
-        ),
-        (1152, 5120): (  # shared expert w13, TP4
-            (8, (16, 4, 8, 3)),
-            (16, (16, 8, 8, 3)),
-            (64, (16, 16, 4, 5)),
-        ),
-        (1792, 5120): (  # wqkv_a
-            (8, (16, 4, 8, 3)),
-            (16, (16, 8, 4, 5)),
-            (32, (16, 16, 8, 1)),
-            (64, (32, 16, 4, 3)),
-        ),
-        (4096, 1280): (  # wq_b TP8, indexer wq_b
-            (4, (16, 4, 4, 3)),
-            (8, (16, 8, 4, 3)),
-            (16, (16, 16, 4, 3)),
-            (32, (32, 16, 4, 3)),
-            (64, (32, 32, 4, 1)),
-        ),
-        (5120, 288): (  # shared expert w2, TP8
-            (4, (16, 4, 4, 5)),
-            (8, (16, 8, 4, 5)),
-            (16, (32, 16, 2, 3)),
-            (32, (16, 16, 2, 3)),
-            (64, (64, 32, 1, 3, 1, 4)),
-        ),
-        (5120, 576): (  # shared expert w2, TP4
-            (4, (32, 4, 4, 3)),
-            (8, (32, 8, 4, 5)),
-            (16, (32, 16, 4, 3)),
-            (32, (64, 16, 2, 3, 1, 2)),
-            (64, (64, 32, 1, 3, 1, 4)),
-        ),
-        (5120, 1024): (  # wo_b, TP8
-            (4, (32, 4, 8, 3)),
-            (8, (32, 8, 8, 3)),
-            (16, (32, 16, 4, 1)),
-            (32, (64, 16, 4, 1)),
-            (64, (64, 32, 2, 3, 1, 4)),
-        ),
-        (5120, 2048): (  # wo_b, TP4
-            (4, (32, 4, 4, 3)),
-            (8, (32, 8, 4, 3)),
-            (16, (32, 16, 8, 1)),
-            (32, (64, 16, 4, 1)),
-            (64, (64, 32, 4, 1)),
-        ),
-        (8192, 1280): (  # wq_b, TP4
-            (8, (16, 16, 4, 1)),
-            (16, (32, 16, 2, 5)),
-            (32, (32, 32, 4, 1)),
-            (64, (64, 32, 4, 1)),
-        ),
-        (25600, 6144): (  # engram wkv
-            (8, (32, 8, 8, 3)),
-            (16, (32, 16, 4, 3)),
-            (32, (128, 32, 4, 1, 1, 2)),
-            (64, (128, 64, 2, 1, 1, 4)),
-        ),
-    },
-}
+# The tuned configurations live in aiter/configs/a16w8_blockscale_tuned_gemm.csv
+# (AITER_CONFIG_GEMM_A16W8_BLOCKSCALE; tuner:
+# csrc/gemm_a16w8_blockscale/gemm_a16w8_blockscale_tune.py), one row per
+# (gfx, cu_num, M, N, K) with the configuration in kernelName. A row serves M
+# from just past the next smaller tuned M of its shape up to its own M: rows at
+# M = 4 and 16 serve M <= 4 and 5..16. M past the last row and untuned shapes
+# use ``default_config``.
+_KERNEL_NAME = re.compile(
+    r"flydsl_a16w8_blockscale_n(\d+)m(\d+)_kw(\d+)_d(\d+)_sk(\d+)_ng(\d+)"
+)
+
+
+def kernel_name(config: tuple) -> str:
+    """The tuned-CSV kernelName of (N_TILE, M_TILE, KW, D[, SK[, NG]])."""
+    n_tile, m_tile, kw, d, sk, ng = (*config, 1, 1)[:6]
+    return f"flydsl_a16w8_blockscale_n{n_tile}m{m_tile}_kw{kw}_d{d}_sk{sk}_ng{ng}"
+
+
+def parse_kernel_name(name: str) -> tuple | None:
+    """(N_TILE, M_TILE, KW, D, SK, NG) of a ``kernel_name``, else None."""
+    match = _KERNEL_NAME.fullmatch(name.strip())
+    return None if match is None else tuple(int(v) for v in match.groups())
+
+
+@functools.lru_cache(maxsize=1)
+def _tuned_file() -> str:
+    from aiter.jit.core import AITER_CONFIGS
+
+    return AITER_CONFIGS.AITER_CONFIG_GEMM_A16W8_BLOCKSCALE_FILE
+
+
+@functools.lru_cache(maxsize=4)
+def _tuned_rows(tuned_file: str) -> dict:
+    """(gfx, cu_num, N, K) -> ((M, config), ...) in increasing M."""
+    import pandas as pd
+
+    if not os.path.exists(tuned_file):
+        return {}
+    rows = {}
+    for row in pd.read_csv(tuned_file).itertuples(index=False):
+        config = parse_kernel_name(str(row.kernelName))
+        if config is None:
+            raise ValueError(f"{tuned_file}: unknown kernelName {row.kernelName}")
+        key = (str(row.gfx), int(row.cu_num), int(row.N), int(row.K))
+        rows.setdefault(key, []).append((int(row.M), config))
+    return {key: tuple(sorted(shape_rows)) for key, shape_rows in rows.items()}
+
+
+def clear_config_cache() -> None:
+    """Re-read the tuned CSV (after the tuner rewrote it or the env changed)."""
+    _tuned_file.cache_clear()
+    _tuned_rows.cache_clear()
+    select_config.cache_clear()
 
 
 def default_config(M: int, N: int, KP: int, cu_num: int) -> tuple:
@@ -113,13 +96,23 @@ def default_config(M: int, N: int, KP: int, cu_num: int) -> tuple:
     return n_tile, m_tile, 4, d
 
 
-def select_config(M: int, N: int, K: int, KP: int, cu_num: int) -> tuple:
-    """The tuned (N_TILE, M_TILE, KW, D[, SK[, NG]]) of (N, K) and M on this CU
-    count, else ``default_config``."""
-    for bound, config in TUNED_CONFIGS.get(cu_num, {}).get((N, K), ()):
+@functools.lru_cache(maxsize=1024)
+def select_config(
+    M: int, N: int, K: int, KP: int, cu_num: int, gfx: str = "gfx942"
+) -> tuple:
+    """The tuned (N_TILE, M_TILE, KW, D, SK, NG) of (N, K) and M on this gfx and
+    CU count (the row of the smallest tuned M >= M), else ``default_config``."""
+    for bound, config in _tuned_rows(_tuned_file()).get((gfx, cu_num, N, K), ()):
         if M <= bound:
             return config
     return default_config(M, N, KP, cu_num)
+
+
+@functools.cache
+def _device_arch(device_index: int) -> tuple:
+    """(cu_num, gfx) of a device."""
+    props = torch.cuda.get_device_properties(device_index)
+    return props.multi_processor_count, props.gcnArchName.split(":")[0]
 
 
 @functools.lru_cache(maxsize=1024)
@@ -196,8 +189,7 @@ def run_gemm_a16w8_blockscale(
     if M == 0:
         return Out
     if config is None:
-        cu_num = torch.cuda.get_device_properties(X.device).multi_processor_count
-        config = select_config(M, N, K, KP, cu_num)
+        config = select_config(M, N, K, KP, *_device_arch(X.device.index))
     if not config_ok(N, K, KP, *config):
         raise ValueError(f"unsupported configuration {config} for N={N} K={K} KP={KP}")
     n_tile, m_tile, kw, d, sk, ng = (*config, 1, 1)[:6]

@@ -376,6 +376,11 @@ class TestConfigShapeCollision(unittest.TestCase):
     def test_a6w6_blockscale(self):
         self._check_family("AITER_CONFIG_GEMM_A6W6", "a6w6_blockscale_tuned_gemm")
 
+    def test_a16w8_blockscale(self):
+        self._check_family(
+            "AITER_CONFIG_GEMM_A16W8_BLOCKSCALE", "a16w8_blockscale_tuned_gemm"
+        )
+
     def test_a6w4_asm(self):
         self._check_family("AITER_CONFIG_GEMM_A6W4_ASM", "a6w4_asm_tuned_gemm")
 

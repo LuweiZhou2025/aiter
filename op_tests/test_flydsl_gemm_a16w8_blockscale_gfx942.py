@@ -4,21 +4,23 @@
 and Out and the 128x128 block-scaled E4M3FNUZ weight of the gfx942 blockscale GEMMs
 (``shuffle_weight(.., (16, 16))`` bytes [N, KP], FP32 scales [ceil(N / 128), KP / 128]).
 
-Checks every tuned row of ``TUNED_CONFIGS``, the default configuration (K tails,
-partial N tiles, several M tiles) and the 4/8-row M tile, N-group and split-K
-options against an FP32 torch reference, that one wrong block scale is caught,
-and CUDA-graph replay; then reports the kernel time and weight bandwidth of the
-DeepSeek-V4.1-Flash decode shapes.
+Checks every tuned row of this GPU in aiter/configs/a16w8_blockscale_tuned_gemm.csv,
+the default configuration (K tails, partial N tiles, several M tiles) and the
+4/8-row M tile, N-group and split-K options against an FP32 torch reference, that
+one wrong block scale is caught, and CUDA-graph replay; then reports the kernel
+time and weight bandwidth of the DeepSeek-V4.1-Flash decode shapes.
 """
 
 import argparse
 
+import pandas as pd
 import torch
 
 import aiter
+from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.gemm_a16w8_blockscale import (
-    TUNED_CONFIGS,
+    parse_kernel_name,
     run_gemm_a16w8_blockscale,
     select_config,
 )
@@ -93,12 +95,19 @@ def _cu_num():
 
 
 def test_tuned_rows():
-    """Every tuned row at the largest M it covers (and M = 1 for the first), so a
-    bad row in TUNED_CONFIGS fails here."""
-    for (n, k), rows in TUNED_CONFIGS.get(_cu_num(), {}).items():
+    """Every tuned row of this GPU at its own M and just past the previous row of
+    its shape (M = 1 for the first), each the configuration ``select_config``
+    picks there, so a bad row in the tuned CSV fails here."""
+    gfx, cu_num = get_gfx_runtime(), _cu_num()
+    df = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_GEMM_A16W8_BLOCKSCALE_FILE)
+    df = df[(df.gfx == gfx) & (df.cu_num == cu_num)].sort_values(["N", "K", "M"])
+    for (n, k), rows in df.groupby(["N", "K"]):
         lo = 1
-        for bound, config in rows:
+        for bound, name in zip(rows.M, rows.kernelName):
+            config = parse_kernel_name(name)
             for m in sorted({lo, bound}):
+                kp = -(-k // 128) * 128
+                assert select_config(m, n, k, kp, cu_num, gfx) == config, (m, n, k)
                 check(m, n, k, config)
             lo = bound + 1
 

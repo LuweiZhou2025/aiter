@@ -33,6 +33,7 @@ class TestCSVValidation(unittest.TestCase):
         ),
         "a4w4_blockscale": "a4w4_blockscale_tuned_gemm.csv",
         "a6w6_blockscale": "a6w6_blockscale_tuned_gemm.csv",
+        "a16w8_blockscale": "a16w8_blockscale_tuned_gemm.csv",
         "a6w4_asm": "a6w4_asm_tuned_gemm.csv",
         "a4w6_asm": "a4w6_asm_tuned_gemm.csv",
         "a8w8_batched": "a8w8_tuned_batched_gemm.csv",
@@ -127,6 +128,9 @@ class TestCSVValidation(unittest.TestCase):
 
     def test_a6w6_blockscale_no_duplicates(self):
         self._check_no_duplicates("a6w6_blockscale")
+
+    def test_a16w8_blockscale_no_duplicates(self):
+        self._check_no_duplicates("a16w8_blockscale")
 
     def test_a6w4_asm_no_duplicates(self):
         self._check_no_duplicates("a6w4_asm")
@@ -286,6 +290,7 @@ class TestCSVValidation(unittest.TestCase):
             "a8w8_bpreshuffle_untuned_gemm.csv",
             "a8w8_blockscale_untuned_gemm.csv",
             "a6w6_blockscale_untuned_gemm.csv",
+            "a16w8_blockscale_untuned_gemm.csv",
             "a6w4_asm_untuned_gemm.csv",
             "a4w6_asm_untuned_gemm.csv",
             "a8w8_untuned_batched_gemm.csv",
