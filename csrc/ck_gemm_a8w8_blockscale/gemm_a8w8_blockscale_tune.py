@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+import math
 import os
+import statistics
 import sys
 from pathlib import Path
 from typing import Any, ClassVar
@@ -210,6 +212,72 @@ def generate_data(m, n, k, seed, device="cuda"):
     }
 
 
+def rerank_gemm(row, preshuffleB, zero_bias):
+    """f(x, weight, x_scale, w_scale, out) running a profiled candidate's kernel."""
+    lib, kid, split_k = row["libtype"], int(row["kernelId"]), int(row["splitK"])
+    name = str(row["kernelName"])
+    if lib == "ck":
+        return lambda *a: run_gemm_a8w8_blockscale(*a, kid, split_k, preshuffleB)
+    if lib == "cktile":
+        return lambda *a: run_gemm_a8w8_blockscale_cktile(*a, kid, split_k, preshuffleB)
+    if lib == "asm":
+        return lambda *a: run_gemm_a8w8_blockscale_asm(
+            *a, zero_bias, name, split_k, preshuffleB
+        )
+    if lib == "opus":
+        return lambda *a: run_gemm_a8w8_blockscale_opus(*a, kid)
+    return lambda *a: run_gemm_a8w8_blockscale_flydsl(*a, name, preshuffleB)
+
+
+def rerank_time_us(M, N, K, gemms, preshuffleB, reps, est_us):
+    """Per-launch us of each GEMM of ``gemms`` (key -> f(x, weight, x_scale,
+    w_scale, out)) behind the 1x128 BF16 activation quant that writes its XQ, as
+    a linear layer runs it, and of that quant alone (key "quant"). CUDA-graph
+    replays over weight copies past the 256 MB MALL, the paths interleaved over
+    ``reps`` rounds; the median. ``est_us`` sizes the replays."""
+    quant = aiter.get_hip_quant(aiter.QuantType.per_1x128)
+    x = torch.randn((M, K), device="cuda").to(dtypes.bf16)
+    weight = (torch.randn((N, K), device="cuda") / 10).to(dtypes.fp8)
+    if preshuffleB:
+        weight = shuffle_weight(weight, layout=(16, 16))
+    block_n, block_k = block_shape
+    w_scale = torch.rand(
+        (-(-N // block_n), -(-K // block_k)), dtype=dtypes.fp32, device="cuda"
+    )
+    copies = max(4, min(256, -(-(1 << 30) // weight.numel())))
+    weights = [weight] + [weight.clone() for _ in range(copies - 1)]
+    out = torch.empty((M, N), dtype=dtypes.bf16, device="cuda")
+    launches = max(copies, min(4 * copies, 128, int(40000 / (est_us + 5))))
+
+    def launch(gemm, w):
+        xq, xs = quant(x, quant_dtype=dtypes.fp8, transpose_scale=preshuffleB)
+        if gemm is not None:
+            gemm(xq, w, xs, w_scale, out)
+
+    stream = torch.cuda.Stream()
+    graphs = {}
+    with torch.cuda.stream(stream):
+        for key, gemm in {"quant": None, **gemms}.items():
+            launch(gemm, weight)
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                for i in range(launches):
+                    launch(gemm, weights[i % copies])
+            graphs[key] = (graph, [])
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    for _ in range(reps):
+        for graph, times in graphs.values():
+            graph.replay()
+            start.record()
+            graph.replay()
+            end.record()
+            end.synchronize()
+            times.append(start.elapsed_time(end) * 1e3 / launches)
+    return {key: statistics.median(times) for key, (_, times) in graphs.items()}
+
+
 class GemmA8W8BlockScaleTuner(GemmCommonTuner):
     def get_gfx(self):
         return _device_arch_and_cu(torch.cuda.current_device())[0]
@@ -222,6 +290,8 @@ class GemmA8W8BlockScaleTuner(GemmCommonTuner):
         "batch": 100,
         "profile_file": "",  # for both results
         "config_env_name": "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE",
+        "rerank_per_lib": 3,
+        "rerank_reps": 7,
     }
 
     def __init__(self, name, keys, resultList, description=""):
@@ -275,6 +345,102 @@ class GemmA8W8BlockScaleTuner(GemmCommonTuner):
             default=list(range(1, BLOCK_PER_CU_MAX + 1)),
             help="List of BlockPerCu values to tune (CKTile only)",
         )
+
+        defaults = self.get_arg_defaults()
+        self.parser.add_argument(
+            "--rerank",
+            action="store_true",
+            help="Re-time the --rerank-per-lib profiled-fastest candidates of each "
+            "libtype of a shape behind the 1x128 activation quant that writes "
+            "their XQ, over weights past the MALL, in CUDA-graph replays, at M and "
+            "at M - 1 - M/16, and keep the lowest sum. Profiling reruns a kernel "
+            "on the inputs it last read, which favors kernels that lose more to a "
+            "freshly written XQ.",
+        )
+        self.parser.add_argument(
+            "--rerank-per-lib",
+            type=int,
+            default=defaults["rerank_per_lib"],
+            help="Candidates of each libtype re-timed by --rerank (default: 3).",
+        )
+        self.parser.add_argument(
+            "--rerank-reps",
+            type=int,
+            default=defaults["rerank_reps"],
+            help="Interleaved rounds of the --rerank timing (default: 7).",
+        )
+
+    def post_process(self, rets, args, topk=-1, fast_mode=False):
+        if topk != 1 or fast_mode or not args.rerank:
+            return super().post_process(rets, args, topk, fast_mode)
+        rets = list(rets)
+        # Every valid candidate of each shape, fastest first.
+        result = super().post_process(rets, args, len(rets), fast_mode)
+        self.topk = 1
+        if not isinstance(result, pd.DataFrame) or result.empty:
+            return result
+        return self._rerank(result, args)
+
+    def _rerank(self, resultdf, args):
+        """One row per shape: of its passing candidates, the --rerank-per-lib
+        fastest of each libtype timed by ``rerank_time_us`` at M and (M >= 4) at
+        M - 1 - M // 16; the lowest sum, with us its time at M less the
+        quant's."""
+        rows = []
+        for key, group in resultdf.groupby(self.keys, sort=False):
+            gfx, cu_num, M, N, K = key[0], *(int(v) for v in key[1:])
+            passed = group["us"].map(lambda t: math.isfinite(t) and t > 0) & (
+                group["errRatio"] <= args.errRatio
+            )
+            if not passed.any():
+                rows.append(group.iloc[0])
+                continue
+            group = group[passed].sort_values("us", kind="stable")
+            cands = group.groupby("libtype", sort=False).head(args.rerank_per_lib)
+            zero_bias = torch.zeros((1, N), dtype=dtypes.fp32, device="cuda")
+            gemms = {
+                i: rerank_gemm(row, args.preshuffle, zero_bias)
+                for i, row in cands.iterrows()
+            }
+            est_us = float(group["us"].iloc[0])
+            times = rerank_time_us(
+                M, N, K, gemms, args.preshuffle, args.rerank_reps, est_us
+            )
+            quant_us = times.pop("quant")
+            # A row also serves the M below it that pad up to it, most of which
+            # no tile divides; some kernels slow down there by more than half.
+            score = dict(times)
+            if M >= 4:
+                odd = rerank_time_us(
+                    M - 1 - M // 16,
+                    N,
+                    K,
+                    gemms,
+                    args.preshuffle,
+                    args.rerank_reps,
+                    est_us,
+                )
+                odd.pop("quant")
+                score = {i: t + odd[i] for i, t in times.items()}
+            torch.cuda.empty_cache()
+            best = min(score, key=score.get)
+            print(
+                f"[rerank] M={M} N={N} K={K} quant {quant_us:.2f} us, "
+                + ", ".join(
+                    f"{cands.loc[i, 'libtype']} {cands.loc[i, 'kernelName']} "
+                    f"splitK={cands.loc[i, 'splitK']} {times[i]:.2f}"
+                    + (f"/{s - times[i]:.2f}" if s != times[i] else "")
+                    for i, s in sorted(score.items(), key=lambda kv: kv[1])
+                )
+                + f" -> {cands.loc[best, 'kernelName']}",
+                flush=True,
+            )
+            row = group.loc[best].copy()
+            row["us"] = round(times[best] - quant_us, 4)
+            info = ((gfx, cu_num, M, N, K), row["kernelId"], row["splitK"], "")
+            row["tflops"], row["bw"] = self.calculate((info, row["us"], 0))
+            rows.append(row)
+        return pd.DataFrame(rows).reset_index(drop=True).infer_objects()
 
     def calculate(self, results, bpes=(1, 1, 2)):
         """

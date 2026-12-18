@@ -132,6 +132,16 @@ selects it.
 --splitK
 ```
 
+#### `--rerank`
+- **Type**: Flag (boolean)
+- **Default**: `False`
+- **Description**: After profiling, re-time the `--rerank-per-lib` (default 3) fastest passing candidates of each libtype of a shape as a linear layer runs them: behind the 1x128 BF16 activation quant that writes their `XQ`, over weight copies past the 256 MB MALL, in CUDA-graph replays interleaved over `--rerank-reps` (default 7) rounds. Each is timed at M and, for M >= 4, at M - 1 - M/16, an M no tile divides that the row also serves through the padded-M lookup; the lowest sum is kept, its `us` the time at M less the quant's. Profiling reruns a kernel on the inputs it last read, which favors kernels that lose more to a freshly written `XQ` (on MI300X the ASM, FlyDSL and OPUS kernels lose more than CK), and times only the row's own M, while some kernels run over 50% slower at an M their tile does not divide.
+
+**Example**:
+```bash
+--preshuffle --libtype all --splitK --rerank
+```
+
 #### `--all`
 - **Type**: Flag (boolean)
 - **Default**: `False`
