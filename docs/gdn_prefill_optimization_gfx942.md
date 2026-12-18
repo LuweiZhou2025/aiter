@@ -8,6 +8,8 @@ Qwen3.8-Flash-Next（PTPC-FP8），8× MI308X（gfx942，80 CU），sglang + ait
 - 服务端：`e2e/tp2_ab3`、`e2e/tp2_ab4`
 - trace：`summary/trace_orig_vs_final.txt`
 
+当前 kernel 的功能、划分和 profile 热点（附示意图）见 [gdn_prefill_kernels_gfx942.md](gdn_prefill_kernels_gfx942.md)。
+
 ## 0. 结论
 
 | 指标 | 优化前 | 优化后 | 提升 |
