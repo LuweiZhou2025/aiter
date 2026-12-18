@@ -1,0 +1,525 @@
+{
+ "meta": {
+  "gpu": "AMD Instinct MI300X",
+  "blas": "_BlasBackend.Cublaslt",
+  "torch": "2.9.1+rocm7.2.0.git7e1940d4"
+ },
+ "rows": [
+  {
+   "stage": "prefill_head",
+   "row": "Q-A+KV",
+   "M": 4096,
+   "N": 1792,
+   "K": 5120,
+   "calls": 20,
+   "trace": {
+    "gemm": 145.05,
+    "quant": 23.24,
+    "dequant_or_reduce": 19.8
+   },
+   "trace_total": 188.09000000000003,
+   "old_rel_err": 0.023721622303128242,
+   "new_rel_err": 0.025572218000888824,
+   "us": {
+    "old_quant": 19.083619117736816,
+    "old_path": 190.60315924175714,
+    "new_path": 107.65788514735335,
+    "old_dequant": 20.27939739873854,
+    "old_gemm": 155.063225051104,
+    "new_quant": 18.608703451641535,
+    "new_gemm": 89.06616598872814
+   },
+   "copies": {
+    "old": 59,
+    "new": 118,
+    "launches": 118
+   },
+   "old_sum": 194.42624156757938,
+   "new_sum": 107.67486944036968
+  },
+  {
+   "stage": "prefill_head",
+   "row": "Q-B",
+   "M": 4096,
+   "N": 32768,
+   "K": 1280,
+   "calls": 20,
+   "trace": {
+    "gemm": 626.16,
+    "quant": 8.85,
+    "dequant_or_reduce": 8.14
+   },
+   "trace_total": 643.15,
+   "old_rel_err": 0.02372889034450054,
+   "new_rel_err": 0.02556386962532997,
+   "us": {
+    "old_quant": 8.194461464881897,
+    "old_path": 652.5726318359375,
+    "new_path": 410.677616412823,
+    "old_dequant": 9.554307621258955,
+    "old_gemm": 626.9377194918119,
+    "new_quant": 7.055153640416952,
+    "new_gemm": 389.8788232069749
+   },
+   "copies": {
+    "old": 20,
+    "new": 26,
+    "launches": 26
+   },
+   "old_sum": 644.6864885779528,
+   "new_sum": 396.9339768473919
+  },
+  {
+   "stage": "prefill_head",
+   "row": "O-B",
+   "M": 4096,
+   "N": 5120,
+   "K": 8192,
+   "calls": 20,
+   "trace": {
+    "gemm": 514.89,
+    "quant": 31.7,
+    "dequant_or_reduce": 26.93
+   },
+   "trace_total": 573.52,
+   "old_rel_err": 0.023733343929052353,
+   "new_rel_err": 0.025576815009117126,
+   "us": {
+    "old_quant": 35.9709606720851,
+    "old_path": 625.4083193265475,
+    "new_path": 449.8939514160156,
+    "old_dequant": 33.83715336139385,
+    "old_gemm": 559.1709063603328,
+    "new_quant": 35.16769179931054,
+    "new_gemm": 420.313651745136
+   },
+   "copies": {
+    "old": 20,
+    "new": 26,
+    "launches": 26
+   },
+   "old_sum": 628.9790203938117,
+   "new_sum": 455.48134354444653
+  },
+  {
+   "stage": "prefill_head",
+   "row": "Index Q",
+   "M": 4096,
+   "N": 4096,
+   "K": 1280,
+   "calls": 6,
+   "trace": {
+    "gemm": 81.13,
+    "quant": 7.68,
+    "dequant_or_reduce": 7.02
+   },
+   "trace_total": 95.83,
+   "old_rel_err": 0.023723497986793518,
+   "new_rel_err": 0.02555539272725582,
+   "us": {
+    "old_quant": 5.913355873852241,
+    "old_path": 107.67685494771818,
+    "new_path": 77.50526056057069,
+    "old_dequant": 6.272766066760552,
+    "old_gemm": 85.64289372141768,
+    "new_quant": 5.940146562529773,
+    "new_gemm": 53.19329238519436
+   },
+   "copies": {
+    "old": 103,
+    "new": 205,
+    "launches": 205
+   },
+   "old_sum": 97.82901566203047,
+   "new_sum": 59.13343894772414
+  },
+  {
+   "stage": "prefill_head",
+   "row": "Engram WKV",
+   "M": 4096,
+   "N": 25600,
+   "K": 6144,
+   "calls": 2,
+   "trace": {
+    "gemm": 2176.73,
+    "quant": 32.3,
+    "dequant_or_reduce": 20.63
+   },
+   "trace_total": 2229.6600000000003,
+   "old_rel_err": 0.023736318573355675,
+   "new_rel_err": 0.025579579174518585,
+   "us": {
+    "old_quant": 29.83157123838152,
+    "old_path": 2300.2010527111233,
+    "new_path": 1285.1166498093378,
+    "old_dequant": 28.441905975341797,
+    "old_gemm": 2263.2073901948474,
+    "new_quant": 30.02057189033145,
+    "new_gemm": 1262.3172033400763
+   },
+   "copies": {
+    "old": 4,
+    "new": 7,
+    "launches": 21
+   },
+   "old_sum": 2321.4808674085707,
+   "new_sum": 1292.3377752304077
+  },
+  {
+   "stage": "prefill_tail",
+   "row": "Q-A+KV",
+   "M": 32,
+   "N": 1792,
+   "K": 5120,
+   "calls": 20,
+   "trace": {
+    "gemm": 11.83,
+    "quant": 4.32,
+    "dequant_or_reduce": 4.3
+   },
+   "trace_total": 20.45,
+   "old_triton_config": {
+    "BLOCK_SIZE_M": 16,
+    "BLOCK_SIZE_N": 64,
+    "BLOCK_SIZE_K": 32,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 1,
+    "num_stages": 2,
+    "waves_per_eu": 2,
+    "SPLIT_K": 8
+   },
+   "old_rel_err": 0.023793281987309456,
+   "new_rel_err": 0.0016596298664808273,
+   "us": {
+    "old_quant": 2.0920536612386758,
+    "old_path": 17.148731792040465,
+    "new_path": 6.094985762558414,
+    "old_gemm": 13.847534265895348,
+    "new_gemm": 6.094985762558414
+   },
+   "copies": {
+    "old": 117,
+    "new": 118,
+    "launches": 354
+   },
+   "old_sum": 15.939587927134024,
+   "new_sum": 6.094985762558414
+  },
+  {
+   "stage": "prefill_tail",
+   "row": "Q-B",
+   "M": 32,
+   "N": 32768,
+   "K": 1280,
+   "calls": 20,
+   "trace": {
+    "gemm": 23.98,
+    "quant": 4.38,
+    "dequant_or_reduce": 0.0
+   },
+   "trace_total": 28.36,
+   "old_triton_config": {
+    "BLOCK_SIZE_M": 32,
+    "BLOCK_SIZE_N": 64,
+    "BLOCK_SIZE_K": 32,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 1,
+    "num_stages": 2,
+    "waves_per_eu": 2
+   },
+   "old_rel_err": 0.023660460487008095,
+   "new_rel_err": 0.0016587203135713935,
+   "us": {
+    "old_quant": 2.160476950498728,
+    "old_path": 26.79590078500601,
+    "new_path": 18.399904324458195,
+    "old_gemm": 24.708812053386982,
+    "new_gemm": 18.399904324458195
+   },
+   "copies": {
+    "old": 26,
+    "new": 26,
+    "launches": 260
+   },
+   "old_sum": 26.86928900388571,
+   "new_sum": 18.399904324458195
+  },
+  {
+   "stage": "prefill_tail",
+   "row": "O-B",
+   "M": 32,
+   "N": 5120,
+   "K": 8192,
+   "calls": 20,
+   "trace": {
+    "gemm": 33.49,
+    "quant": 4.14,
+    "dequant_or_reduce": 4.33
+   },
+   "trace_total": 41.96,
+   "old_triton_config": {
+    "BLOCK_SIZE_M": 16,
+    "BLOCK_SIZE_N": 128,
+    "BLOCK_SIZE_K": 32,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 1,
+    "num_stages": 2,
+    "waves_per_eu": 0,
+    "SPLIT_K": 8
+   },
+   "old_rel_err": 0.023787718266248703,
+   "new_rel_err": 0.0016610833117738366,
+   "us": {
+    "old_quant": 2.1452154104526224,
+    "old_path": 39.72037388728215,
+    "new_path": 17.955719507657566,
+    "old_gemm": 37.51672598031851,
+    "new_gemm": 17.955719507657566
+   },
+   "copies": {
+    "old": 26,
+    "new": 26,
+    "launches": 260
+   },
+   "old_sum": 39.66194139077113,
+   "new_sum": 17.955719507657566
+  },
+  {
+   "stage": "prefill_tail",
+   "row": "Index Q",
+   "M": 32,
+   "N": 4096,
+   "K": 1280,
+   "calls": 10,
+   "trace": {
+    "gemm": 9.99,
+    "quant": 4.45,
+    "dequant_or_reduce": 0.0
+   },
+   "trace_total": 14.440000000000001,
+   "old_triton_config": {
+    "BLOCK_SIZE_M": 16,
+    "BLOCK_SIZE_N": 16,
+    "BLOCK_SIZE_K": 32,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 1,
+    "num_stages": 1,
+    "waves_per_eu": 0
+   },
+   "old_rel_err": 0.02377942204475403,
+   "new_rel_err": 0.0016553993336856365,
+   "us": {
+    "old_quant": 2.0658926265995676,
+    "old_path": 14.504260551638719,
+    "new_path": 3.931841326922905,
+    "old_gemm": 11.993222120331556,
+    "new_gemm": 3.931841326922905
+   },
+   "copies": {
+    "old": 205,
+    "new": 205,
+    "launches": 410
+   },
+   "old_sum": 14.059114746931122,
+   "new_sum": 3.931841326922905
+  },
+  {
+   "stage": "decode",
+   "row": "Q-A+KV",
+   "M": 8,
+   "N": 1792,
+   "K": 5120,
+   "calls": 40,
+   "trace": {
+    "gemm": 7.79,
+    "quant": 4.96,
+    "dequant_or_reduce": 4.87
+   },
+   "trace_total": 17.62,
+   "old_triton_config": {
+    "BLOCK_SIZE_M": 16,
+    "BLOCK_SIZE_N": 64,
+    "BLOCK_SIZE_K": 32,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 1,
+    "num_stages": 2,
+    "waves_per_eu": 2,
+    "SPLIT_K": 16
+   },
+   "old_rel_err": 0.02377314679324627,
+   "new_rel_err": 0.0016550248255953193,
+   "us": {
+    "old_quant": 2.0185650068487826,
+    "old_path": 12.530588160800395,
+    "new_path": 4.776677842867577,
+    "old_gemm": 9.753675110596047,
+    "new_gemm": 4.776677842867577
+   },
+   "copies": {
+    "old": 117,
+    "new": 118,
+    "launches": 354
+   },
+   "old_sum": 11.77224011744483,
+   "new_sum": 4.776677842867577
+  },
+  {
+   "stage": "decode",
+   "row": "Q-B",
+   "M": 8,
+   "N": 8192,
+   "K": 1280,
+   "calls": 40,
+   "trace": {
+    "gemm": 11.23,
+    "quant": 4.88,
+    "dequant_or_reduce": 0.0
+   },
+   "trace_total": 16.11,
+   "old_triton_config": {
+    "BLOCK_SIZE_M": 16,
+    "BLOCK_SIZE_N": 16,
+    "BLOCK_SIZE_K": 32,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 1,
+    "num_stages": 1,
+    "waves_per_eu": 0
+   },
+   "old_rel_err": 0.02332393452525139,
+   "new_rel_err": 0.001670297235250473,
+   "us": {
+    "old_quant": 1.9873010302052914,
+    "old_path": 14.717375190512648,
+    "new_path": 4.278944919796052,
+    "old_gemm": 12.300536856296379,
+    "new_gemm": 4.278944919796052
+   },
+   "copies": {
+    "old": 103,
+    "new": 103,
+    "launches": 309
+   },
+   "old_sum": 14.28783788650167,
+   "new_sum": 4.278944919796052
+  },
+  {
+   "stage": "decode",
+   "row": "O-B",
+   "M": 8,
+   "N": 5120,
+   "K": 2048,
+   "calls": 40,
+   "trace": {
+    "gemm": 7.9,
+    "quant": 4.92,
+    "dequant_or_reduce": 5.32
+   },
+   "trace_total": 18.14,
+   "old_triton_config": {
+    "BLOCK_SIZE_M": 16,
+    "BLOCK_SIZE_N": 64,
+    "BLOCK_SIZE_K": 32,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 1,
+    "num_stages": 2,
+    "waves_per_eu": 2,
+    "SPLIT_K": 8
+   },
+   "old_rel_err": 0.023385116830468178,
+   "new_rel_err": 0.001659050234593451,
+   "us": {
+    "old_quant": 1.966676279950682,
+    "old_path": 12.738892947200046,
+    "new_path": 4.539178027304245,
+    "old_gemm": 10.291705239552124,
+    "new_gemm": 4.539178027304245
+   },
+   "copies": {
+    "old": 103,
+    "new": 103,
+    "launches": 309
+   },
+   "old_sum": 12.258381519502807,
+   "new_sum": 4.539178027304245
+  },
+  {
+   "stage": "decode",
+   "row": "Index Q",
+   "M": 8,
+   "N": 4096,
+   "K": 1280,
+   "calls": 16,
+   "trace": {
+    "gemm": 5.14,
+    "quant": 4.75,
+    "dequant_or_reduce": 4.88
+   },
+   "trace_total": 14.77,
+   "old_triton_config": {
+    "BLOCK_SIZE_M": 16,
+    "BLOCK_SIZE_N": 64,
+    "BLOCK_SIZE_K": 32,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 1,
+    "num_stages": 2,
+    "waves_per_eu": 2,
+    "SPLIT_K": 8
+   },
+   "old_rel_err": 0.023349644616246223,
+   "new_rel_err": 0.0016543358797207475,
+   "us": {
+    "old_quant": 2.0115317367925876,
+    "old_path": 9.953726791754,
+    "new_path": 3.18888280449844,
+    "old_gemm": 7.679682824669815,
+    "new_gemm": 3.18888280449844
+   },
+   "copies": {
+    "old": 205,
+    "new": 205,
+    "launches": 410
+   },
+   "old_sum": 9.691214561462402,
+   "new_sum": 3.18888280449844
+  },
+  {
+   "stage": "decode",
+   "row": "Engram WKV",
+   "M": 8,
+   "N": 25600,
+   "K": 6144,
+   "calls": 2,
+   "trace": {
+    "gemm": 74.78,
+    "quant": 5.12,
+    "dequant_or_reduce": 0.0
+   },
+   "trace_total": 79.9,
+   "old_triton_config": {
+    "BLOCK_SIZE_M": 16,
+    "BLOCK_SIZE_N": 16,
+    "BLOCK_SIZE_K": 32,
+    "GROUP_SIZE_M": 1,
+    "num_warps": 1,
+    "num_stages": 1,
+    "waves_per_eu": 2
+   },
+   "old_rel_err": 0.023507213220000267,
+   "new_rel_err": 0.0016579045914113522,
+   "us": {
+    "old_quant": 2.1661892820969513,
+    "old_path": 93.37884026604729,
+    "new_path": 42.971029244794806,
+    "old_gemm": 92.22085135323661,
+    "new_gemm": 42.971029244794806
+   },
+   "copies": {
+    "old": 7,
+    "new": 7,
+    "launches": 259
+   },
+   "old_sum": 94.38704063533356,
+   "new_sum": 42.971029244794806
+  }
+ ]
+}

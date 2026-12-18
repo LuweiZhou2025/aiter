@@ -1,0 +1,43 @@
+# probe_paths.py (HIP_VISIBLE_DEVICES=0, accuracy only): rel L2 / calc_diff vs FP32 reference; tri_a = aiter gemm_afp8wfp8
+LLVM ERROR: Unsupported DotScaleOp found when converting TritonGPU to LLVM.
+FlyDSL A8W8 kernel: flydsl_blockscale_8w_2x4lds_pf1_256x256x128_F8_F8_B16_ps1 | arch gfx942:sramecc+:xnack-
+  tri_a failed: RuntimeError: PassManager::run failed
+wqkv_a        M=    4: fly_a16w8: rel 1.63e-03 diff 1.3e-06 fly_a8w8: rel 2.54e-02 diff 3.2e-04 tri_b: rel 2.64e-02 diff 3.5e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+wqkv_a        M=   64: fly_a16w8: rel 1.66e-03 diff 1.4e-06 fly_a8w8: rel 2.56e-02 diff 3.3e-04 tri_b: rel 2.69e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+wqkv_a        M=16384: fly_a8w8: rel 2.56e-02 diff 3.3e-04 tri_b: rel 2.67e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+wq_b          M=    4: fly_a16w8: rel 1.66e-03 diff 1.4e-06 fly_a8w8: rel 2.54e-02 diff 3.2e-04 tri_b: rel 2.61e-02 diff 3.4e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+wq_b          M=   64: fly_a16w8: rel 1.65e-03 diff 1.4e-06 fly_a8w8: rel 2.56e-02 diff 3.3e-04 tri_b: rel 2.65e-02 diff 3.5e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+wq_b          M=16384: fly_a8w8: rel 2.56e-02 diff 3.3e-04 tri_b: rel 2.67e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+wo_b          M=    4: fly_a16w8: rel 1.66e-03 diff 1.4e-06 fly_a8w8: rel 2.55e-02 diff 3.3e-04 tri_b: rel 2.68e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+wo_b          M=   64: fly_a16w8: rel 1.66e-03 diff 1.4e-06 fly_a8w8: rel 2.57e-02 diff 3.3e-04 tri_b: rel 2.67e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+wo_b          M=16384: fly_a8w8: rel 2.56e-02 diff 3.3e-04 tri_b: rel 2.67e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+shared_w13    M=    4: fly_a16w8: rel 1.63e-03 diff 1.3e-06 fly_a8w8: rel 2.53e-02 diff 3.2e-04 tri_b: rel 2.61e-02 diff 3.4e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+shared_w13    M=   64: fly_a16w8: rel 1.66e-03 diff 1.4e-06 fly_a8w8: rel 2.56e-02 diff 3.3e-04 tri_b: rel 2.67e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+shared_w13    M=16384: fly_a8w8: rel 2.56e-02 diff 3.3e-04 tri_b: rel 2.67e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+shared_w2     M=    4: fly_a16w8: rel 1.66e-03 diff 1.4e-06 fly_a8w8: rel 2.49e-02 diff 3.1e-04 tri_b: rel 2.68e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+shared_w2     M=   64: fly_a16w8: rel 1.66e-03 diff 1.4e-06 fly_a8w8: rel 2.54e-02 diff 3.2e-04 tri_b: rel 2.65e-02 diff 3.5e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+shared_w2     M=16384: fly_a8w8: rel 2.55e-02 diff 3.2e-04 tri_b: rel 2.67e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+indexer_wq_b  M=    4: fly_a16w8: rel 1.68e-03 diff 1.4e-06 fly_a8w8: rel 2.59e-02 diff 3.4e-04 tri_b: rel 2.65e-02 diff 3.5e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+indexer_wq_b  M=   64: fly_a16w8: rel 1.66e-03 diff 1.4e-06 fly_a8w8: rel 2.57e-02 diff 3.3e-04 tri_b: rel 2.66e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+indexer_wq_b  M=16384: fly_a8w8: rel 2.56e-02 diff 3.3e-04 tri_b: rel 2.67e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+engram_wkv    M=    4: fly_a16w8: rel 1.65e-03 diff 1.4e-06 fly_a8w8: rel 2.55e-02 diff 3.3e-04 tri_b: rel 2.68e-02 diff 3.6e-04
+  tri_a failed: RuntimeError: PassManager::run failed
+engram_wkv    M=   64: fly_a16w8: rel 1.66e-03 diff 1.4e-06 fly_a8w8: rel 2.56e-02 diff 3.3e-04 tri_b: rel 2.67e-02 diff 3.6e-04
