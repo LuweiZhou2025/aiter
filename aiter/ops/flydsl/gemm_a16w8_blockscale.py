@@ -115,6 +115,16 @@ def _device_arch(device_index: int) -> tuple:
     return props.multi_processor_count, props.gcnArchName.split(":")[0]
 
 
+def usable_config(M: int, N: int, K: int, KP: int, device_index: int) -> tuple | None:
+    """The configuration ``run_gemm_a16w8_blockscale`` would run on this device, or
+    None off gfx942 and for a shape it cannot serve."""
+    cu_num, gfx = _device_arch(device_index)
+    if gfx != "gfx942":
+        return None
+    config = select_config(M, N, K, KP, cu_num, gfx)
+    return config if config_ok(N, K, KP, *config) else None
+
+
 @functools.lru_cache(maxsize=1024)
 def _compile(N, K, KP, n_tile, m_tile, kw, d, device_index, sk=1, ng=1):
     from .kernels.gemm_a16w8_blockscale_gfx942 import (

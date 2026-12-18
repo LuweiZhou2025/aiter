@@ -7,16 +7,20 @@ and Out and the 128x128 block-scaled E4M3FNUZ weight of the gfx942 blockscale GE
 Checks every tuned row of this GPU in aiter/configs/a16w8_blockscale_tuned_gemm.csv,
 the default configuration (K tails, partial N tiles, several M tiles) and the
 4/8-row M tile, N-group and split-K options against an FP32 torch reference, that
-one wrong block scale is caught, and CUDA-graph replay; then reports the kernel
-time and weight bandwidth of the DeepSeek-V4.1-Flash decode shapes.
+one wrong block scale is caught, CUDA-graph replay, and the M split of
+aiter.gemm_a16w8_blockscale_bpreshuffle; then reports the kernel time and weight
+bandwidth of the DeepSeek-V4.1-Flash decode shapes.
 """
 
 import argparse
+from unittest import mock
 
 import pandas as pd
 import torch
+import torch.nn.functional as F
 
 import aiter
+from aiter import dtypes
 from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.gemm_a16w8_blockscale import (
@@ -168,6 +172,44 @@ def test_graph_replay():
     assert torch.equal(out, eager), "graph replay differs from eager"
 
 
+def test_unified_entry():
+    """gemm_a16w8_blockscale_bpreshuffle runs the A16W8 GEMM on X as it is up to the
+    M limit (AITER_A16W8_BLOCKSCALE_MAX_M, 64) for BF16 in and out, else quantizes X
+    (padded to KP) to FP8 in 1x128 groups for gemm_a8w8_blockscale_bpreshuffle,
+    whose tuned split-K rows add their partials in BF16 (hence 1%, not exact)."""
+    quant = aiter.get_hip_quant(aiter.QuantType.per_1x128)
+    for n, k in ((1792, 5120), (5120, 576)):
+        wq, ws, deq = make_weight(n, k)
+        kp = wq.shape[1]
+        for m, dtype, max_m in (
+            (1, dtypes.bf16, 64),
+            (64, dtypes.bf16, 64),
+            (65, dtypes.bf16, 64),
+            (300, dtypes.bf16, 64),
+            (16, dtypes.fp16, 64),
+            (16, dtypes.bf16, 0),
+        ):
+            x = (torch.randn((m, k)) * 2).to(torch.bfloat16)
+            with mock.patch(
+                "aiter.ops.gemm_op_a16w8._a16w8_blockscale_max_m",
+                return_value=max_m,
+            ):
+                out = aiter.gemm_a16w8_blockscale_bpreshuffle(x, wq, ws, dtype)
+            assert out.dtype == dtype and tuple(out.shape) == (m, n)
+            if m <= max_m and dtype == dtypes.bf16:
+                ratio = max_err_ratio(out, x.float() @ deq.t())
+                assert ratio <= 1, (m, n, k, max_m, ratio)
+                continue
+            xq, xs = quant(F.pad(x, (0, kp - k)), quant_dtype=dtypes.fp8)
+            ref = (xq.float() * xs.repeat_interleave(128, 1))[:, :k] @ deq.t()
+            rel = ((out.float() - ref).norm() / ref.norm()).item()
+            assert rel < 1e-2, (m, n, k, dtype, max_m, rel)
+    out = aiter.gemm_a16w8_blockscale_bpreshuffle(
+        torch.empty((0, k), dtype=torch.bfloat16), wq, ws
+    )
+    assert tuple(out.shape) == (0, n)
+
+
 def bench(names, ms):
     for name in names:
         n, k = SHAPES[name]
@@ -200,6 +242,7 @@ def main():
     test_config_variants()
     test_wrong_scale_caught()
     test_graph_replay()
+    test_unified_entry()
     if not args.no_perf:
         bench(args.shapes, args.m)
 
