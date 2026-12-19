@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash 在 gfx942 上的 dense FP8 GEMM：文档汇总
 
-本目录汇总 2026-12-14 至 12-18 这次工作的文档、脚本和数据。
+本目录汇总 2026-12-14 至 12-19 这次工作的文档、脚本和数据。
 
 - 硬件：MI300X（gfx942，304 CU，750 W）。
 - 代码：
@@ -13,6 +13,7 @@
 
 | 文档 | 内容 |
 |---|---|
+| [summary.md](summary.md) | **总结**：<br>• blockwise 与 PTPC、原生 MXFP8 相对 BF16 参考的精度<br>• 替换前后的性能，推算到 MI325X，以及端到端收益估计<br>• sglang 集成与 aiter 主要接口 |
 | [deepseek_v4_dense_gemm_trace.md](deepseek_v4_dense_gemm_trace.md) | 按 MI325X 上的 prefill / decode trace 分析 DeepSeek-V4.1-Flash 的 dense GEMM：每个投影的形状、调用次数、kernel 与时间，以及权重量化、融合和共享专家的执行方式 |
 | [mxfp8_weight_conversion_design.md](mxfp8_weight_conversion_design.md) | 设计文档，包括：<br>• UE8M0 32×32 FP8 权重转成 128×128 FNUZ 的方案和误差分析<br>• PR #8765 prefill kernel 的调优与 ATT 分析（第 5 节，含 epilogue 合并写、BF16 舍入、更小的 tile）<br>• sglang 集成、GSM8K、Triton 基线调优、TP4 / TP8 与 16K prefill（第 9 节） |
 | [mxfp8_gfx942_accuracy.md](mxfp8_gfx942_accuracy.md) | 转换方案的精度验证：权重级、GEMM 级、BF16 输出舍入、本分支 commit 的逐位比较，以及端到端 GSM8K |
@@ -25,11 +26,11 @@
 
 | 目录 | 内容 |
 |---|---|
-| [scripts/](scripts/) | 01、02 的测试脚本：`common.py`、`bench_decode.py`、`bench_prefill.py`、`make_tables.py`、`peak_fp8.py`、`probe_paths.py`、`*.hip`<br>04 的脚本：`bench_trace_rows.py`、`tune_old_triton.py`、`tune_old_bf16.py` |
+| [scripts/](scripts/) | 01、02 的测试脚本：`common.py`、`bench_decode.py`、`bench_prefill.py`、`make_tables.py`、`peak_fp8.py`、`probe_paths.py`、`*.hip`<br>04 的脚本：`bench_trace_rows.py`、`tune_old_triton.py`、`tune_old_bf16.py`<br>总结的脚本：`accuracy_schemes.py`、`trace_spans.py` |
 | [scripts/att/](scripts/att/) | 设计文档 5.6 节的 ATT 与探测脚本 |
 | [scripts/sglang/](scripts/sglang/) | 设计文档第 9 节的 sglang 启动、评测、Triton 调优脚本 |
 | [scripts/unified/](scripts/unified/) | 03 的对比、逐行检查、重排和端到端脚本 |
-| [data/](data/) | 01、02 的结果：`decode_tp4_*`、`prefill_m16384_*`、`peak_fp8.json`、`probe_paths.txt`、`tables.md`<br>04 的结果：`trace_rows_*.json`、`triton_mi300x/`、`bf16_mi300x.json`、`tunableop_mi300x.csv` |
+| [data/](data/) | 01、02 的结果：`decode_tp4_*`、`prefill_m16384_*`、`peak_fp8.json`、`probe_paths.txt`、`tables.md`<br>04 的结果：`trace_rows_*.json`、`triton_mi300x/`、`bf16_mi300x.json`、`tunableop_mi300x.csv`<br>总结的结果：`accuracy_schemes.json` |
 | [data/unified/](data/unified/) | 03 的结果 |
 
 不少脚本里写的是绝对路径，例如 `/tmp/sgl_env`、`/tmp/a16w8`、`/dev/shm/DeepSeek-V4.1-Flash`，换机器时需要改。
@@ -48,6 +49,7 @@ aiter，分支 `gfx942-a16w8-blockscale-small-m`：
 | `5bb80b6a0` | A8W8 tuner 加 `--rerank` |
 | `b7f972e44` | 统一入口 `gemm_a16w8_blockscale_bpreshuffle`，以及 TP4 调优表 |
 | `70302984a` | CP4 prefill 的 2 个形状（5120×8192、32768×1280）的调优行 |
+| `4c7689ab7` | gfx942 FP4 MQA-logits indexer kernel（来自 PR #7017），缓存编译后的 launch |
 
 sglang，分支 `gfx942-mxfp8-block128`：
 
@@ -56,3 +58,4 @@ sglang，分支 `gfx942-mxfp8-block128`：
 | `d174565bb2` | gfx942 上把 UE8M0 32×32 FP8 linear 转成 128×128 block FP8 |
 | `b21c2bfdd0` | decode 大小的 M 走 FlyDSL A16W8 |
 | `976b6a40e8` | linear 只调用 aiter 的统一入口 |
+| `8484ab5228` | Triton [32, 32] 回退路径：MI300X 调优配置、split-K、分块 1×32 量化 |
